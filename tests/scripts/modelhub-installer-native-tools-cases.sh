@@ -88,13 +88,20 @@ test_native_tools_transaction_migration_rolls_back() {
   native_tools_write_legacy_config "$config_path"
   before="$(managed_state_digest "$case_dir")"
   perform_install >"$case_dir/output" 2>&1
-  "$TEST_NODE_BIN" --input-type=module - "$config_path" <<'JS'
+  /usr/bin/sqlite3 "$case_dir/home/.cc-switch/cc-switch.db" \
+    "SELECT json_extract(settings_config, '$.config') FROM providers WHERE id='bytedance-modelhub-official-cli' AND app_type='codex';" \
+    >"$case_dir/provider.toml"
+  "$TEST_NODE_BIN" --input-type=module - "$config_path" "$case_dir/provider.toml" <<'JS'
 import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import { parse } from 'smol-toml';
 const config = parse(readFileSync(process.argv[2], 'utf8'));
 assert.deepEqual(Object.keys(config.mcp_servers), ['codex_app'], 'transaction kept legacy launchers');
 assert.equal(config.plugins['computer-use@openai-bundled'].enabled, false);
+const provider = parse(readFileSync(process.argv[3], 'utf8'));
+assert.deepEqual(provider.plugins, config.plugins, 'App startup would lose plugin preferences from provider snapshot');
+assert.deepEqual(provider.mcp_servers, config.mcp_servers, 'App startup would lose custom MCP from provider snapshot');
+assert.equal(provider.model_providers.custom.base_url, 'https://aidp.bytedance.net/api/modelhub/online', 'provider snapshot must retain real upstream');
 JS
   rollback_latest >"$case_dir/rollback-output" 2>&1
   assert_equals "$(managed_state_digest "$case_dir")" "$before"

@@ -41,3 +41,31 @@ Final R30 verification: the full run completed 149 cases before an external
 interruption killed release-smoke. Re-ran release-smoke, R27/R28/R29 and the
 native suite; the union covers all 167 expected cases with no missing case.
 The resource pin and array-table protection are included in this final tree.
+
+Release preparation regression (2026-12-07): completed a fresh uninterrupted
+167-case run. Launching the actual published 3.24.0 App in an isolated test home
+revealed that the first proxy rebuild dropped plugin preferences from the
+Golden provider snapshot. Added a failing transaction assertion, then synced
+the installed Codex config into the local ModelHub provider before launch,
+changing only its canonical proxy URL back to the real upstream. Six native
+groups and the final full 167-case run passed after this fix.
+
+The real App now preserves plugin choices, custom MCP and App tool settings
+through first startup and restart; JSON and SSE requests retain tool
+declarations through a loopback fixture upstream. Current desktop native
+Computer Use returned Finder and Chrome screenshots and accessibility state;
+the automation read interface returned successfully. No successful real AK ModelHub
+inference or scheduled creation/trigger was executed, and the reported
+colleague failure has not been reproduced on that machine.
+
+R30 assets are prepared and checksum-verified, with the original 3.24.0 App
+unchanged. Publication, main merge, latest promotion and Feishu release
+Changelog/date synchronization remain pending.
+
+A minimal live request to the configured ModelHub upstream using the inherited
+AK and default gpt-5.6-sol returned HTTP 400 / -1028: model retired, migrate to
+Ark. The official migration guide requires an Ark project, regional endpoint
+mapping and new authentication; it states SG migration is expected December 9.
+Read-only Ark endpoint discovery could not continue without selecting one of
+the visible projects. Do not publish the unchanged default route; obtain the
+intended project and complete successful inference and native task acceptance.

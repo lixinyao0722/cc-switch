@@ -3379,6 +3379,49 @@ install_golden_settings() {
   fi
 }
 
+sync_installed_codex_provider_config() {
+  local database="$1"
+  local config_file="$2"
+  local work_dir
+  local provider_config
+  local config_sql
+  local updated_rows
+
+  # The App rebuilds its first takeover from the Provider snapshot. Keep the
+  # installed preferences there too, while retaining the real upstream rather
+  # than persisting the local listener as an upstream (which creates a loop).
+  if ! work_dir="$(mktemp -d "$(dirname "$database")/.provider-config.XXXXXX")"; then
+    die 'failed to stage the installed Codex provider config'
+    return 1
+  fi
+  provider_config="$work_dir/config.toml"
+  if ! /usr/bin/awk '
+    $0 == "base_url = \"http://127.0.0.1:15721/v1\"" {
+      print "base_url = \"https://aidp.bytedance.net/api/modelhub/online\""
+      replacements++
+      next
+    }
+    { print }
+    END { if (replacements != 1) exit 1 }
+  ' "$config_file" >"$provider_config" || ! /bin/chmod 0600 "$provider_config"; then
+    /bin/rm -rf "$work_dir" || true
+    die 'installed Codex config must contain exactly one canonical ModelHub route'
+    return 1
+  fi
+  config_sql="$(sql_quote "$provider_config")"
+  if ! updated_rows="$(/usr/bin/sqlite3 "$database" "BEGIN IMMEDIATE;
+UPDATE providers SET settings_config=json_set(settings_config, '$.config', CAST(readfile($config_sql) AS TEXT))
+WHERE id='$MODELHUB_PROVIDER_ID' AND app_type='codex';
+SELECT changes();
+COMMIT;")" || [[ "$updated_rows" != '1' ]] \
+    || [[ "$(golden_sqlite_scalar "$database" "SELECT json_extract(settings_config, '$.config')=CAST(readfile($config_sql) AS TEXT) FROM providers WHERE id='$MODELHUB_PROVIDER_ID' AND app_type='codex';")" != '1' ]]; then
+    /bin/rm -rf "$work_dir" || true
+    die 'failed to synchronize installed Codex preferences to the ModelHub provider'
+    return 1
+  fi
+  /bin/rm -rf "$work_dir" || return 1
+}
+
 install_runtime_files() {
   local resources_dir="$1"
   local plist_work_dir
@@ -3437,6 +3480,8 @@ install_runtime_files() {
     "$CC_SWITCH_DATABASE_PATH" \
     "$INSTALL_USER_HOME" \
     || return 1
+  sync_installed_codex_provider_config \
+    "$CC_SWITCH_DATABASE_PATH" "$CODEX_CONFIG_PATH" || return 1
   record_changed_target "$CC_SWITCH_SETTINGS_PATH" || return 1
   install_golden_settings \
     "$resources_dir/golden/settings.json" \
