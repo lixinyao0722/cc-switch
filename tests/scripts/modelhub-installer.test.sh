@@ -26,6 +26,7 @@ TEST_TMP="$(mktemp -d "${TMPDIR:-/tmp}/cc-switch-installer-tests.XXXXXX")"
 TEST_RENAME_HELPER="$TEST_TMP/rename-exclusive"
 TESTS_RUN=0
 TESTS_FAILED=0
+TEST_NODE_BIN="$(command -v node)"
 
 cleanup() {
   local state_file
@@ -297,17 +298,6 @@ test_r17_defaults_include_native_compaction_and_context_controls() {
     "$GOLDEN_CODEX_CONFIG" \
     'enabled-reasoning-efforts = ["low", "medium", "high", "xhigh", "max"]' \
     1
-  assert_occurrences "$GOLDEN_CODEX_CONFIG" '[plugins."computer-use@openai-bundled"]' 1
-  assert_occurrences "$GOLDEN_CODEX_CONFIG" 'enabled = true' 2
-  assert_occurrences "$GOLDEN_CODEX_CONFIG" '[mcp_servers.computer-use]' 1
-  assert_occurrences "$GOLDEN_CODEX_CONFIG" 'args = ["mcp"]' 1
-  assert_occurrences "$GOLDEN_CODEX_CONFIG" 'command = "./Codex Computer Use.app/Contents/SharedSupport/SkyComputerUseClient.app/Contents/MacOS/SkyComputerUseClient"' 1
-  assert_occurrences "$GOLDEN_CODEX_CONFIG" 'cwd = "."' 1
-  assert_occurrences "$GOLDEN_CODEX_CONFIG" '[mcp_servers.node_repl]' 1
-  assert_occurrences "$GOLDEN_CODEX_CONFIG" 'command = "/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node_repl"' 1
-  assert_occurrences "$GOLDEN_CODEX_CONFIG" '[mcp_servers.node_repl.env]' 1
-  assert_occurrences "$GOLDEN_CODEX_CONFIG" 'BROWSER_USE_AVAILABLE_BACKENDS = "chrome,iab"' 1
-  assert_occurrences "$GOLDEN_CODEX_CONFIG" 'BROWSER_USE_CODEX_APP_BUILD_FLAVOR = "prod"' 1
   assert_occurrences "$GOLDEN_CODEX_CONFIG" 'base_url = "http://127.0.0.1:15721/v1"' 1
   assert_equals \
     "$(/usr/bin/jq -r '.models[] | select(.slug == "gpt-5.5-2026-04-24") | [.context_window, .max_context_window, .effective_context_window_percent] | @tsv' "$MODEL_CATALOG")" \
@@ -1630,13 +1620,10 @@ test_preflight_rejects_golden_codex_without_r17_defaults() {
   cp "$GOLDEN_CODEX_CONFIG" "$case_dir/missing-prefix.toml"
   cp "$GOLDEN_CODEX_CONFIG" "$case_dir/missing-context-usage.toml"
   cp "$GOLDEN_CODEX_CONFIG" "$case_dir/missing-prevent-sleep.toml"
-  cp "$GOLDEN_CODEX_CONFIG" "$case_dir/missing-computer-use-plugin.toml"
-  cp "$GOLDEN_CODEX_CONFIG" "$case_dir/disabled-computer-use-plugin.toml"
   cp "$GOLDEN_CODEX_CONFIG" "$case_dir/duplicate-computer-use-mcp.toml"
   cp "$GOLDEN_CODEX_CONFIG" "$case_dir/stale-review-model.toml"
   cp "$GOLDEN_CODEX_CONFIG" "$case_dir/upstream-live-route.toml"
   cp "$GOLDEN_CODEX_CONFIG" "$case_dir/wide-reasoning-menu.toml"
-  cp "$GOLDEN_CODEX_CONFIG" "$case_dir/missing-node-repl.toml"
   cp "$GOLDEN_CODEX_CONFIG" "$case_dir/missing-remote-compaction.toml"
   /usr/bin/perl -0pi -e 's/model_auto_compact_token_limit = 600000/model_auto_compact_token_limit = 829_674/' \
     "$case_dir/stale-compact.toml"
@@ -1646,12 +1633,6 @@ test_preflight_rejects_golden_codex_without_r17_defaults() {
     "$case_dir/missing-context-usage.toml"
   /usr/bin/perl -0pi -e 's/\npreventSleepWhileRunning = true//' \
     "$case_dir/missing-prevent-sleep.toml"
-  /usr/bin/perl -0pi -e 's/\n\[plugins\."computer-use\@openai-bundled"\]\nenabled = true\n//' \
-    "$case_dir/missing-computer-use-plugin.toml"
-  /usr/bin/perl -0pi -e 's/(\[plugins\."computer-use\@openai-bundled"\]\n)enabled = true/$1enabled = false/' \
-    "$case_dir/disabled-computer-use-plugin.toml"
-  printf '%s\n' '' '[plugins."browser@openai-bundled"]' 'enabled = true' \
-    >>"$case_dir/disabled-computer-use-plugin.toml"
   printf '%s\n' '' '[mcp_servers.computer-use]' 'command = "duplicate"' \
     >>"$case_dir/duplicate-computer-use-mcp.toml"
   /usr/bin/perl -0pi -e 's/review_model = "gpt-5.5-2026-04-24"/review_model = "gpt-5.6-sol"/' \
@@ -1660,8 +1641,6 @@ test_preflight_rejects_golden_codex_without_r17_defaults() {
     "$case_dir/upstream-live-route.toml"
   /usr/bin/perl -0pi -e 's/enabled-reasoning-efforts = \["low", "medium", "high", "xhigh", "max"\]/enabled-reasoning-efforts = ["low", "medium", "high", "xhigh", "max", "ultra"]/' \
     "$case_dir/wide-reasoning-menu.toml"
-  /usr/bin/perl -0pi -e 's/\n\[mcp_servers\.node_repl\][\s\S]*?\n\[model_providers\.custom\]/\n[model_providers.custom]/' \
-    "$case_dir/missing-node-repl.toml"
   /usr/bin/perl -0pi -e 's/\nremote_compaction_v2 = true//' \
     "$case_dir/missing-remote-compaction.toml"
 
@@ -1669,13 +1648,10 @@ test_preflight_rejects_golden_codex_without_r17_defaults() {
   assert_command_fails validate_golden_codex_template "$case_dir/missing-prefix.toml"
   assert_command_fails validate_golden_codex_template "$case_dir/missing-context-usage.toml"
   assert_command_fails validate_golden_codex_template "$case_dir/missing-prevent-sleep.toml"
-  assert_command_fails validate_golden_codex_template "$case_dir/missing-computer-use-plugin.toml"
-  assert_command_fails validate_golden_codex_template "$case_dir/disabled-computer-use-plugin.toml"
   assert_command_fails validate_golden_codex_template "$case_dir/duplicate-computer-use-mcp.toml"
   assert_command_fails validate_golden_codex_template "$case_dir/stale-review-model.toml"
   assert_command_fails validate_golden_codex_template "$case_dir/upstream-live-route.toml"
   assert_command_fails validate_golden_codex_template "$case_dir/wide-reasoning-menu.toml"
-  assert_command_fails validate_golden_codex_template "$case_dir/missing-node-repl.toml"
   assert_command_fails validate_golden_codex_template "$case_dir/missing-remote-compaction.toml"
 }
 
@@ -1752,7 +1728,7 @@ test_preflight_downloads_from_immutable_release_tag() {
   printf 'app\n' >"$remote_dir/CC-Switch-ModelHub-3.24.0-arm64.app.zip"
   printf 'resources\n' >"$remote_dir/modelhub-installer-resources.tar.gz"
   printf 'checksums\n' >"$remote_dir/SHA256SUMS.txt"
-  assert_equals "$RELEASE_TAG" 'modelhub-installer-20261027-r29'
+  assert_equals "$RELEASE_TAG" 'modelhub-installer-20261207-r30'
   printf '%s\n' \
     '#!/bin/bash' \
     'set -euo pipefail' \
@@ -1765,7 +1741,7 @@ test_preflight_downloads_from_immutable_release_tag() {
     '    *) shift ;;' \
     '  esac' \
     'done' \
-    '[[ "$url" == *"/releases/download/modelhub-installer-20261027-r29/"* ]]' \
+    '[[ "$url" == *"/releases/download/modelhub-installer-20261207-r30/"* ]]' \
     'cp "$FAKE_RELEASE_DIR/${url##*/}" "$output"' \
     >"$curl_stub"
   chmod +x "$curl_stub"
@@ -2547,7 +2523,7 @@ test_managed_config_install_uses_private_var_staging_for_privileged_copy() {
 }
 
 test_r26_release_contract() {
-  assert_equals "$RELEASE_TAG" 'modelhub-installer-20261027-r29'
+  assert_equals "$RELEASE_TAG" 'modelhub-installer-20261207-r30'
   assert_equals "$APP_ASSET" 'CC-Switch-ModelHub-3.24.0-arm64.app.zip'
   assert_contains "$GOLDEN_CODEX_CONFIG" 'model_provider = "custom"'
   assert_contains "$GOLDEN_CODEX_CONFIG" '[model_providers.custom]'
@@ -3287,8 +3263,6 @@ test_transaction_default_merge_preserves_personalized_codex_config() {
   assert_contains "$config_path" 'review_model = "gpt-5.5-2026-04-24"'
   assert_contains "$config_path" 'approval_policy = "never"'
   assert_contains "$config_path" 'enabled-reasoning-efforts = ["low", "medium", "high", "xhigh", "max"]'
-  assert_contains "$config_path" '[mcp_servers.computer-use]'
-  assert_contains "$config_path" '[mcp_servers.node_repl]'
   assert_contains "$config_path" 'base_url = "http://127.0.0.1:15721/v1"'
 }
 
@@ -3533,7 +3507,7 @@ test_package_builds_exact_allowlisted_release_assets() {
 
   assert_contains \
     "$output_dir/install.sh" \
-    "readonly RELEASE_TAG='modelhub-installer-20261027-r29'"
+    "readonly RELEASE_TAG='modelhub-installer-20261207-r30'"
   actual_files="$(find "$output_dir" -maxdepth 1 -type f -exec basename '{}' \; | LC_ALL=C sort)"
   expected_files="$(printf '%s\n' \
     'CC-Switch-ModelHub-3.24.0-arm64.app.zip' \
@@ -4183,6 +4157,7 @@ run_test "release-smoke installs repeats and rolls back packaged assets" test_re
 source "$REPO_ROOT/tests/scripts/modelhub-installer-r27-cases.sh"
 source "$REPO_ROOT/tests/scripts/modelhub-installer-r28-cases.sh"
 source "$REPO_ROOT/tests/scripts/modelhub-installer-r29-cases.sh"
+source "$REPO_ROOT/tests/scripts/modelhub-installer-native-tools-cases.sh"
 
 if [[ "$TESTS_RUN" -eq 0 ]]; then
   echo "No tests matched filter: $TEST_FILTER" >&2

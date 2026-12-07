@@ -15,6 +15,18 @@ ChatGPT App
 
 ## 安装（ModelHub R29 正式版，2026-10-27）
 
+### R30 原生工具配置修复（待发布，2026-12-07）
+
+后续安装器不再写入旧版 Computer Use / Node REPL MCP 启动路径，也不
+强制开启 Computer Use 插件。官方 App 管理这些工具的安装、运行时和权限；
+使用官方签名 CLI 只保证受信进程身份，不保证每个会话都已加载全部原生工具。
+默认合并会清理完整匹配 R29 及以前安装器的 MCP 块；有额外字段、嵌套表、
+不同路径或不同环境值时保留整组配置。已有插件开关、自定义 MCP 和
+`codex_app` 工具设置保持原样；明确选择完整覆盖时仍按标准配置覆盖。
+此变更尚未发布到下面的 R29 安装入口。源码固定新标签
+`modelhub-installer-20261207-r30`，避免下载含旧配置的 R29 资源；标签发布
+前应使用配套本地资源进行验证，不能直接运行源码安装器的在线安装路径。
+
 R26 在 R25 的 ModelHub 治理目录和 GPT-6 Astra 基础上，统一安装器与 CC Switch 运行时使用的 Codex 模型目录。保存 ModelHub 供应商时，会把用户新增映射合并进 Astra、Sol、Terra、Luna、GPT-5.5、GPT-5.4、GPT-5.2 等默认模型，并恢复 `low`、`medium` 推理等级。默认模型仍为 `gpt-5.6-sol`，应用版本继续为 `3.24.0`；历史基线和安装边界见 [R24 发布与验收说明](modelhub-r24-local-delivery-zh.md)。
 
 正式发布标签为 `modelhub-installer-20261027-r29`，资源由本 fork 的 GitHub Release 提供。R29 在辅助脚本完成状态轮询前显式请求 LaunchAgent 启动，兼容 on-demand-only GUI 会话；不终止已运行任务，仍检查完成状态和凭据环境。延续此前修复：R29 修复 R27 签名检查提前关闭输出管道、误报登录环境加载失败的问题；完整读取签名信息，并保留严格校验。支持新版 ChatGPT 的 `Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex`，并兼容旧版 `Contents/Resources/codex`；签名校验使用真实 CLI，不使用 shell 启动入口。登录时会刷新 CLI 路径。R29 沿用 R26 的 3.24.0 签名应用和配置策略，默认关闭“支持手机远程会话”：安装器不创建或写入系统 managed config，桌面 Codex 仍可使用本地代理。手机远程路由需在供应商编辑页明确开启后保存。应用内仍保留官方更新渠道，将来官方版本超过 3.24.0 时，先核对定制能力兼容性再升级。
@@ -63,6 +75,28 @@ base_url = "http://127.0.0.1:15721/v1"
 ```
 
 Codex 已经运行时可能不会热更新这些设置或新的 catalog。安装完成后若界面状态未刷新，请重启 Codex；迁移完成后可直接打开旧任务继续。
+
+上面的原生工具配置是 R29 历史状态；待发布修复的 Golden 不再包含
+`[plugins]` 或 `[mcp_servers]`。新安装由 App 提供原生工具，用户在
+Settings > Computer use 中安装或开启 Any App，并按 macOS 提示授予
+屏幕录制和辅助功能权限。浏览器扩展在 App 的 Browser 插件界面连接。
+
+遇到“定时不可用”时，先检查桌面新会话的实际工具列表或工具发现结果是否
+包含 `automation_update`，并检查 App 工具 MCP 启动日志。工具存在而模型
+报告没有时，继续查工具发现；工具实际缺失时查 App 加载和设置。不要
+通过手写自动化文件代替受支持的创建接口。定时任务使用 App 的 Scheduled
+（旧版 Automations）入口，CLI 不提供该管理界面。
+
+`native pipe closed before response` 指向浏览器扩展与 Native Host 的
+传输失败。检查扩展是否启用、Native Host 是否注册；注册异常时通过 App
+的 Browser 插件界面重新安装连接。`SCStreamErrorDomain -3811` 是
+ScreenCaptureKit 音视频捕获内部失败，不能仅凭此错误断言没有授权。
+配置迁移不会修复 Native Host 注册、操作系统捕获错误或账号功能限制。
+对照测试应使用同一 App、同一插件设置的全新官方/ModelHub 会话，并保留
+原始调用和启动日志。
+
+官方说明：[Computer Use](https://developers.openai.com/codex/computer-use)、
+[Scheduled tasks](https://developers.openai.com/codex/app/automations)。
 
 ## 一键切换 ModelHub 与官方 Codex
 

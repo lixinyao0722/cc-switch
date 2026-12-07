@@ -18,22 +18,6 @@ show-context-window-usage = true
 preventSleepWhileRunning = true
 enabled-reasoning-efforts = ["low", "medium", "high", "xhigh", "max"]
 
-[plugins."computer-use@openai-bundled"]
-enabled = true
-
-[mcp_servers.computer-use]
-args = ["mcp"]
-command = "./Codex Computer Use.app/Contents/SharedSupport/SkyComputerUseClient.app/Contents/MacOS/SkyComputerUseClient"
-cwd = "."
-enabled = true
-
-[mcp_servers.node_repl]
-command = "/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node_repl"
-
-[mcp_servers.node_repl.env]
-BROWSER_USE_AVAILABLE_BACKENDS = "chrome,iab"
-BROWSER_USE_CODEX_APP_BUILD_FLAVOR = "prod"
-
 [model_providers.custom]
 name = "modelhub"
 wire_api = "responses"
