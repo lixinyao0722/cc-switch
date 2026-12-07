@@ -69,3 +69,11 @@ mapping and new authentication; it states SG migration is expected December 9.
 Read-only Ark endpoint discovery could not continue without selecting one of
 the visible projects. Do not publish the unchanged default route; obtain the
 intended project and complete successful inference and native task acceptance.
+
+The user subsequently explicitly requested merging the code and publishing
+R30. Release scope is the validated installer compatibility fix and resources,
+with the existing 3.24.0 App. Preserve the -1028 upstream retirement as a known
+issue in the Release and installation guide; do not claim Ark migration or
+successful native end-to-end acceptance. Promote the complete verified assets
+to latest only after main merge and draft asset readback, then synchronize
+the Feishu installation date and R30 release record.
