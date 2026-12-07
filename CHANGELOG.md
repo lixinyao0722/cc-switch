@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.24.0-ModelHub-R30] - 2026-12-07
+
+- **ModelHub 原生工具配置兼容**：安装器不再固定旧版 Computer Use / Node REPL 启动路径或强制开启 Computer Use 插件，由官方 App 管理原生工具及运行时。默认合并只清理完整匹配旧安装器的 MCP 配置，保留用户插件开关、自定义启动配置与 App 工具设置；安装回滚仍恢复原始文件。
+- **首次启动配置保留**：合并后的 Codex 配置同步到本机 ModelHub 供应商快照，避免 App 首次重建代理配置时丢失插件偏好；快照保留真实 ModelHub 上游，防止代理循环。
+- **排障边界**：补充定时工具加载、Chrome Native Messaging 和 macOS 截图错误的独立核验步骤。该修复处理安装配置，不代表浏览器连接或截图问题已在用户机器上恢复。
+- **安装包与已知问题**：固定标签 `modelhub-installer-20261207-r30`，更新安装器和资源包，复用已发布的 3.24.0 arm64 App。2026-12-07 默认模型 `gpt-5.6-sol` 的真实 ModelHub 探测返回 HTTP 400 / `-1028`（模型下线，需迁移方舟）；R30 不改变模型接入，不能解决此上游问题。
+
 ## [3.24.0-ModelHub-R29] - 2026-10-27
 
 - **按需启动兼容**：修复 GUI 会话处于 on-demand-only 模式时，LaunchAgent 已注册但未运行，安装第 8 步等待 30 秒后超时的问题。在轮询前显式请求 kickstart，不使用 -k，避免终止已运行的辅助脚本。

@@ -13,11 +13,25 @@ ChatGPT App
 
 官方 CLI 负责 ChatGPT App 的受信进程身份和标准 Responses 协议。CC Switch 只在目标 ModelHub Provider 上转换内部 API 链路字段，不修改 Codex 二进制。
 
-## 安装（ModelHub R29 正式版，2026-10-27）
+## 安装（ModelHub R30 正式版，2026-12-07）
+
+### R30 原生工具配置修复（2026-12-07）
+
+R30 安装器不再写入旧版 Computer Use / Node REPL MCP 启动路径，也不
+强制开启 Computer Use 插件。官方 App 管理这些工具的安装、运行时和权限；
+使用官方签名 CLI 只保证受信进程身份，不保证每个会话都已加载全部原生工具。
+默认合并会清理完整匹配 R29 及以前安装器的 MCP 块；有额外字段、嵌套表、
+不同路径或不同环境值时保留整组配置。已有插件开关、自定义 MCP 和
+`codex_app` 工具设置保持原样；明确选择完整覆盖时仍按标准配置覆盖。
+安装后将合并配置同步到本机 ModelHub 供应商快照，保留真实上游地址，
+使 App 首次启动重建接管配置时仍保留用户偏好。这份快照只在用户机器
+生成，个性化配置不会进入公共安装包。
+正式标签为 `modelhub-installer-20261207-r30`，安装器与资源包按同一
+版本校验。下载与说明见 [R30 Release](https://github.com/lixinyao0722/cc-switch/releases/tag/modelhub-installer-20261207-r30)。
 
 R26 在 R25 的 ModelHub 治理目录和 GPT-6 Astra 基础上，统一安装器与 CC Switch 运行时使用的 Codex 模型目录。保存 ModelHub 供应商时，会把用户新增映射合并进 Astra、Sol、Terra、Luna、GPT-5.5、GPT-5.4、GPT-5.2 等默认模型，并恢复 `low`、`medium` 推理等级。默认模型仍为 `gpt-5.6-sol`，应用版本继续为 `3.24.0`；历史基线和安装边界见 [R24 发布与验收说明](modelhub-r24-local-delivery-zh.md)。
 
-正式发布标签为 `modelhub-installer-20261027-r29`，资源由本 fork 的 GitHub Release 提供。R29 在辅助脚本完成状态轮询前显式请求 LaunchAgent 启动，兼容 on-demand-only GUI 会话；不终止已运行任务，仍检查完成状态和凭据环境。延续此前修复：R29 修复 R27 签名检查提前关闭输出管道、误报登录环境加载失败的问题；完整读取签名信息，并保留严格校验。支持新版 ChatGPT 的 `Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex`，并兼容旧版 `Contents/Resources/codex`；签名校验使用真实 CLI，不使用 shell 启动入口。登录时会刷新 CLI 路径。R29 沿用 R26 的 3.24.0 签名应用和配置策略，默认关闭“支持手机远程会话”：安装器不创建或写入系统 managed config，桌面 Codex 仍可使用本地代理。手机远程路由需在供应商编辑页明确开启后保存。应用内仍保留官方更新渠道，将来官方版本超过 3.24.0 时，先核对定制能力兼容性再升级。
+资源由本 fork 的 GitHub Release 提供。R30 延续 R29 的按需 LaunchAgent 启动兼容及 R28 的完整签名输出校验；支持新版 ChatGPT 的 `Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex`，并兼容旧版 `Contents/Resources/codex`。签名校验使用真实 CLI，登录时刷新 CLI 路径。R30 复用 3.24.0 arm64 App，默认关闭“支持手机远程会话”：安装器不创建或写入系统 managed config，手机远程路由需在供应商编辑页明确开启后保存。应用内仍保留官方更新渠道，将来官方版本超过 3.24.0 时，先核对定制能力兼容性再升级。
 
 安装器支持 macOS 12 及以上版本的 Apple Silicon Mac。开始前只需从管理员处获取 `MODELHUB_AK`；如果 `/Applications/ChatGPT.app` 不存在，安装器会从 OpenAI 官方固定 HTTPS 地址下载新版 ChatGPT DMG，挂载、验签并安装。安装完成后，用户仍需自行打开 ChatGPT 并登录。
 
@@ -27,9 +41,9 @@ R23 基于 CC Switch 3.20.0，补齐 ModelHub / OpenAI Official 双向切换的�
 curl -fsSL https://github.com/lixinyao0722/cc-switch/releases/latest/download/install.sh | bash -s
 ```
 
-必须以当前登录用户运行，不要在 `curl` 或 `bash` 前添加 `sudo`。安装器用中文步骤提示资源校验、备份、配置处理、确认或输入 AK、启动和健康/黄金路由检查；如果 ChatGPT 缺失，则从 OpenAI 官方来源安装。`~/.codex/config.toml` 默认合并 R26 管理字段并保留个性化配置，明确确认后才完整覆盖；`settings.json` 保留用户偏好并更新必要路由字段。注意，完整安装仍会用 Golden 替换 `~/.cc-switch/cc-switch.db`，包括其中原有的自定义供应商；安装前保留完整备份。R26 的系统 managed config 默认不变；手机远程开关在 App 中单独管理。资源使用清洗后的可移植 Provider、模型 catalog 和批准的 Codex/MCP 字段，不包含日志、会话、用量记录、备份和凭据。
+必须以当前登录用户运行，不要在 `curl` 或 `bash` 前添加 `sudo`。安装器用中文步骤提示资源校验、备份、配置处理、确认或输入 AK、启动和健康/黄金路由检查；如果 ChatGPT 缺失，则从 OpenAI 官方来源安装。`~/.codex/config.toml` 默认合并管理字段并保留个性化配置，明确确认后才完整覆盖；`settings.json` 保留用户偏好并更新必要路由字段。注意，完整安装仍会用 Golden 替换 `~/.cc-switch/cc-switch.db`，包括其中原有的自定义供应商；安装前保留完整备份。系统 managed config 默认不变；手机远程开关在 App 中单独管理。公共资源使用清洗后的可移植 Provider 和模型 catalog，不包含原生 MCP/插件覆盖、日志、会话、用量记录、备份和凭据。
 
-检测到已有 `~/.codex/config.toml` 时，安装器会询问是否使用 R26 标准配置完整覆盖。回车或 `N` 默认采用合并模式：刷新 R26 管理的模型、远程压缩、Desktop、Computer Use、Node REPL 和 ModelHub 字段，同时保留编辑器、Marketplace、项目授权及其他插件配置；顶层 `model_provider = "custom"` 必须写入且只能出现一次。输入 `Y` 才完整覆盖。若现有文件使用带引号键、点分键、多行字符串或多行数组等复杂 TOML，无法安全合并时默认 `N` 停止安装，明确输入 `Y` 才覆盖。新安装没有现有配置时直接写入 Golden。
+检测到已有 `~/.codex/config.toml` 时，安装器会询问是否使用 R26 标准配置完整覆盖。回车或 `N` 默认采用合并模式：刷新模型、远程压缩、Desktop 和 ModelHub 字段，清理完整匹配旧安装器的原生 MCP 块，同时保留编辑器、Marketplace、项目授权、插件开关和自定义 MCP；顶层 `model_provider = "custom"` 必须写入且只能出现一次。输入 `Y` 才完整覆盖。若现有文件使用带引号键、点分键、多行字符串或多行数组等复杂 TOML，无法安全合并时默认 `N` 停止安装，明确输入 `Y` 才覆盖。新安装没有现有配置时直接写入 Golden。
 
 Golden Codex 配置固定以下安装后状态：
 
@@ -42,27 +56,47 @@ show-context-window-usage = true
 preventSleepWhileRunning = true
 enabled-reasoning-efforts = ["low", "medium", "high", "xhigh", "max"]
 
-[plugins."computer-use@openai-bundled"]
-enabled = true
-
-[mcp_servers.computer-use]
-args = ["mcp"]
-command = "./Codex Computer Use.app/Contents/SharedSupport/SkyComputerUseClient.app/Contents/MacOS/SkyComputerUseClient"
-cwd = "."
-enabled = true
-
-[mcp_servers.node_repl]
-command = "/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node_repl"
-
-[mcp_servers.node_repl.env]
-BROWSER_USE_AVAILABLE_BACKENDS = "chrome,iab"
-BROWSER_USE_CODEX_APP_BUILD_FLAVOR = "prod"
-
 [model_providers.custom]
 base_url = "http://127.0.0.1:15721/v1"
 ```
 
 Codex 已经运行时可能不会热更新这些设置或新的 catalog。安装完成后若界面状态未刷新，请重启 Codex；迁移完成后可直接打开旧任务继续。
+
+R30 Golden 不再包含
+`[plugins]` 或 `[mcp_servers]`。新安装由 App 提供原生工具，用户在
+Settings > Computer use 中安装或开启 Any App，并按 macOS 提示授予
+屏幕录制和辅助功能权限。浏览器扩展在 App 的 Browser 插件界面连接。
+
+遇到“定时不可用”时，先检查桌面新会话的实际工具列表或工具发现结果是否
+包含 `automation_update`，并检查 App 工具 MCP 启动日志。工具存在而模型
+报告没有时，继续查工具发现；工具实际缺失时查 App 加载和设置。不要
+通过手写自动化文件代替受支持的创建接口。定时任务使用 App 的 Scheduled
+（旧版 Automations）入口，CLI 不提供该管理界面。
+
+`native pipe closed before response` 指向浏览器扩展与 Native Host 的
+传输失败。检查扩展是否启用、Native Host 是否注册；注册异常时通过 App
+的 Browser 插件界面重新安装连接。`SCStreamErrorDomain -3811` 是
+ScreenCaptureKit 音视频捕获内部失败，不能仅凭此错误断言没有授权。
+配置迁移不会修复 Native Host 注册、操作系统捕获错误或账号功能限制。
+对照测试应使用同一 App、同一插件设置的全新官方/ModelHub 会话，并保留
+原始调用和启动日志。
+
+官方说明：[Computer Use](https://developers.openai.com/codex/computer-use)、
+[Scheduled tasks](https://developers.openai.com/codex/app/automations)。
+
+2026-12-07 发布准备回归：完整安装器测试 167 项通过；复用发布的
+3.24.0 App，在隔离目录验证首次启动、重启、插件/MCP 保留，以及本地
+测试上游的 JSON/SSE 和工具声明透传。当前桌面原生调用可读取 Finder
+及 Chrome 的截图和辅助功能状态，定时工具的只读接口成功返回。没有
+使用真实 AK 做完整 ModelHub 新会话对照，也没有创建或触发定时任务；
+这些结果不能作为同事机器已恢复的证明。
+
+已知上游问题：2026-12-07 的最小真实上游探测使用默认 `gpt-5.6-sol`，
+返回 HTTP 400 / `-1028`，提示模型已在 ModelHub 下线并需迁移方舟。
+R30 发布安装配置兼容修复，不改变模型接入。使用已下线模型的用户
+仍需确认目标方舟项目、区域、Endpoint 映射与鉴权，并完成真实推理、
+工具调用和定时触发验收；不能只替换网关域名。迁移说明见
+[官方指南](https://bytedance.larkoffice.com/wiki/XltfwVK9iih2eOkGPV0ciP3on5e)。
 
 ## 一键切换 ModelHub 与官方 Codex
 

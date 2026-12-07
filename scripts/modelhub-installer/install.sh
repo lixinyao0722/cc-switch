@@ -7,7 +7,7 @@ export PATH
 
 readonly MODELHUB_SECTION='[model_providers.custom]'
 readonly RELEASE_REPOSITORY='lixinyao0722/cc-switch'
-readonly RELEASE_TAG='modelhub-installer-20261027-r29'
+readonly RELEASE_TAG='modelhub-installer-20261207-r30'
 readonly INSTALLER_ASSET='install.sh'
 readonly APP_ASSET='CC-Switch-ModelHub-3.24.0-arm64.app.zip'
 readonly RESOURCES_ASSET='modelhub-installer-resources.tar.gz'
@@ -1070,66 +1070,6 @@ validate_model_catalog() {
   fi
 }
 
-golden_computer_use_plugin_is_enabled() {
-  local file="$1"
-
-  awk '
-    BEGIN {
-      in_target = 0
-      section_count = 0
-      enabled_count = 0
-      enabled_true_count = 0
-    }
-    /^[[:space:]]*\[/ {
-      line = $0
-      sub(/^[[:space:]]*/, "", line)
-      sub(/[[:space:]]*$/, "", line)
-      in_target = (line == "[plugins.\"computer-use@openai-bundled\"]")
-      if (in_target) section_count += 1
-      next
-    }
-    in_target && /^[[:space:]]*enabled[[:space:]]*=/ {
-      enabled_count += 1
-      if ($0 ~ /^[[:space:]]*enabled[[:space:]]*=[[:space:]]*true([[:space:]]*(#.*)?)?$/) {
-        enabled_true_count += 1
-      }
-    }
-    END {
-      exit(section_count == 1 && enabled_count == 1 && enabled_true_count == 1 ? 0 : 1)
-    }
-  ' "$file"
-}
-
-golden_computer_use_mcp_is_enabled() {
-  local file="$1"
-
-  awk '
-    BEGIN {
-      in_target = 0
-      section_count = 0
-      enabled_count = 0
-      enabled_true_count = 0
-    }
-    /^[[:space:]]*\[/ {
-      line = $0
-      sub(/^[[:space:]]*/, "", line)
-      sub(/[[:space:]]*$/, "", line)
-      in_target = (line == "[mcp_servers.computer-use]")
-      if (in_target) section_count += 1
-      next
-    }
-    in_target && /^[[:space:]]*enabled[[:space:]]*=/ {
-      enabled_count += 1
-      if ($0 ~ /^[[:space:]]*enabled[[:space:]]*=[[:space:]]*true([[:space:]]*(#.*)?)?$/) {
-        enabled_true_count += 1
-      }
-    }
-    END {
-      exit(section_count == 1 && enabled_count == 1 && enabled_true_count == 1 ? 0 : 1)
-    }
-  ' "$file"
-}
-
 golden_config_exact_line_count() {
   local file="$1"
   local expected="$2"
@@ -1157,24 +1097,13 @@ validate_golden_codex_template() {
     || ! grep -Fq -- 'show-context-window-usage = true' "$file" \
     || ! grep -Fq -- 'preventSleepWhileRunning = true' "$file" \
     || [[ "$(golden_config_exact_line_count "$file" 'enabled-reasoning-efforts = ["low", "medium", "high", "xhigh", "max"]')" != '1' ]] \
-    || ! golden_computer_use_plugin_is_enabled "$file" \
-    || ! golden_computer_use_mcp_is_enabled "$file" \
-    || [[ "$(golden_config_exact_line_count "$file" '[mcp_servers.computer-use]')" != '1' ]] \
-    || [[ "$(golden_config_exact_line_count "$file" 'args = ["mcp"]')" != '1' ]] \
-    || [[ "$(golden_config_exact_line_count "$file" 'command = "./Codex Computer Use.app/Contents/SharedSupport/SkyComputerUseClient.app/Contents/MacOS/SkyComputerUseClient"')" != '1' ]] \
-    || [[ "$(golden_config_exact_line_count "$file" 'cwd = "."')" != '1' ]] \
-    || [[ "$(golden_config_exact_line_count "$file" '[mcp_servers.node_repl]')" != '1' ]] \
-    || [[ "$(golden_config_exact_line_count "$file" 'command = "/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node_repl"')" != '1' ]] \
-    || [[ "$(golden_config_exact_line_count "$file" '[mcp_servers.node_repl.env]')" != '1' ]] \
-    || [[ "$(golden_config_exact_line_count "$file" 'BROWSER_USE_AVAILABLE_BACKENDS = "chrome,iab"')" != '1' ]] \
-    || [[ "$(golden_config_exact_line_count "$file" 'BROWSER_USE_CODEX_APP_BUILD_FLAVOR = "prod"')" != '1' ]] \
     || ! grep -Fq -- 'request_max_retries = 2' "$file" \
     || ! grep -Fq -- 'stream_max_retries = 3' "$file"; then
     die 'golden Codex config does not match the portable ModelHub contract'
     return 1
   fi
   if LC_ALL=C grep -E -i -q \
-    '/Users/|localhost:15721|experimental_bearer_token|OPENAI_API_KEY|access_token|refresh_token|id_token|^[[:space:]]*retry_429[[:space:]]*=' \
+    '/Users/|localhost:15721|experimental_bearer_token|OPENAI_API_KEY|access_token|refresh_token|id_token|^[[:space:]]*retry_429[[:space:]]*=|^[[:space:]]*\[+(mcp_servers|plugins)([[:space:].]|\])' \
     "$file"; then
     die 'golden Codex config contains a forbidden path, route, or credential field'
     return 1
@@ -2176,6 +2105,87 @@ codex_config_requires_explicit_overwrite() {
   return 2
 }
 
+# Only remove complete blocks emitted by the old installer. App and custom
+# MCP configuration must survive, even when the server has the same name.
+filter_legacy_native_tool_overrides() {
+  awk '
+    function trim(s) {
+      sub(/^[[:space:]]+/, "", s)
+      sub(/[[:space:]]+$/, "", s)
+      return s
+    }
+    function unquote(s) {
+      if (s ~ /^".*"$/ || s ~ /^\047.*\047$/) return substr(s, 2, length(s) - 2)
+      return s
+    }
+    function kind(s, parts, n) {
+      if (s !~ /^\[/) return ""
+      sub(/^\[+/, "", s)
+      sub(/\]+([[:space:]]*(#.*)?)?$/, "", s)
+      n = split(s, parts, ".")
+      if (unquote(trim(parts[1])) != "mcp_servers") return "other"
+      if (unquote(trim(parts[2])) == "computer-use") return "computer"
+      if (unquote(trim(parts[2])) == "node_repl") return "node"
+      return "other"
+    }
+    function finish() {
+      blocks[++block_count] = block
+      owners[block_count] = group
+      if (!valid) invalid[group] = 1
+      roots[group] += root_count
+      envs[group] += env_count
+      commands[group] += command_count
+      args[group] += args_count
+      cwds[group] += cwd_count
+      enabled[group] += enabled_count
+      backends[group] += backends_count
+      flavors[group] += flavor_count
+      block = ""
+      root_count = env_count = command_count = args_count = cwd_count = enabled_count = backends_count = flavor_count = 0
+      valid = 1
+    }
+    BEGIN { valid = 1 }
+    {
+      # Internal spacing/inline comments are not an installer fingerprint. Preserve
+      # uncertain blocks rather than parsing arbitrary TOML in the migration.
+      line = trim($0)
+      if (line ~ /^\[/) {
+        next_group = kind(line)
+        if (next_group != group) { finish(); group = next_group }
+        section = line
+        if (group == "computer") {
+          if (line == "[mcp_servers.computer-use]") root_count++
+          else valid = 0
+        } else if (group == "node") {
+          if (line == "[mcp_servers.node_repl]") root_count++
+          else if (line == "[mcp_servers.node_repl.env]") env_count++
+          else valid = 0
+        }
+      } else if (line != "" && line !~ /^#/) {
+        if (group == "computer") {
+          if (line == "command = \"./Codex Computer Use.app/Contents/SharedSupport/SkyComputerUseClient.app/Contents/MacOS/SkyComputerUseClient\"") command_count++
+          else if (line == "args = [\"mcp\"]") args_count++
+          else if (line == "cwd = \".\"") cwd_count++
+          else if (line == "enabled = true") enabled_count++
+          else valid = 0
+        } else if (group == "node") {
+          if (section == "[mcp_servers.node_repl]" && line == "command = \"/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node_repl\"") command_count++
+          else if (section == "[mcp_servers.node_repl.env]" && line == "BROWSER_USE_AVAILABLE_BACKENDS = \"chrome,iab\"") backends_count++
+          else if (section == "[mcp_servers.node_repl.env]" && line == "BROWSER_USE_CODEX_APP_BUILD_FLAVOR = \"prod\"") flavor_count++
+          else valid = 0
+        }
+      }
+      block = block $0 "\n"
+    }
+    END {
+      finish()
+      remove["computer"] = !invalid["computer"] && roots["computer"] == 1 && commands["computer"] == 1 && args["computer"] == 1 && cwds["computer"] == 1 && enabled["computer"] == 1
+      remove["node"] = !invalid["node"] && roots["node"] == 1 && envs["node"] == 1 && commands["node"] == 1 && backends["node"] == 1 && flavors["node"] == 1
+      for (i = 1; i <= block_count; i++) if (!remove[owners[i]]) printf "%s", blocks[i]
+    }
+  ' "$1"
+}
+
 merge_codex_config() {
   local source_file="$1"
   local template_file="$2"
@@ -2229,6 +2239,12 @@ merge_codex_config() {
       return 1
     fi
   fi
+  if ! filter_legacy_native_tool_overrides "$effective_source" >"$work_dir/native-tools-filtered.toml"; then
+    /bin/rm -rf "$work_dir" || true
+    die 'failed to migrate legacy native tool overrides'
+    return 1
+  fi
+  effective_source="$work_dir/native-tools-filtered.toml"
 
   render_template "$template_file" "$rendered_template" '__USER_HOME__' "$escaped_home" || {
     /bin/rm -rf "$work_dir" || true
@@ -2278,20 +2294,6 @@ merge_codex_config() {
         in_features=0
         continue
         ;;
-      computer-use-plugin|computer-use-mcp|node-repl-mcp)
-        if [[ "$in_desktop" == "1" ]]; then
-          cat "$managed_desktop" >>"$filtered_source" || return 1
-        fi
-        if [[ "$in_features" == "1" ]]; then
-          cat "$managed_features" >>"$filtered_source" || return 1
-        fi
-        skip_modelhub=0
-        skip_managed_section=1
-        in_root=0
-        in_desktop=0
-        in_features=0
-        continue
-        ;;
       desktop)
         if [[ "$in_desktop" == "1" ]]; then
           cat "$managed_desktop" >>"$filtered_source" || return 1
@@ -2306,7 +2308,7 @@ merge_codex_config() {
         in_features=0
         saw_desktop=1
         ;;
-      table)
+      table|computer-use-plugin|computer-use-mcp|node-repl-mcp)
         if printf '%s\n' "$line" | grep -Eq '^[[:space:]]*\[features\][[:space:]]*$'; then
           if [[ "$in_desktop" == "1" ]]; then
             cat "$managed_desktop" >>"$filtered_source" || return 1
@@ -2399,10 +2401,7 @@ merge_codex_config() {
   fi
   if ! printf '\n' >>"$merged_file" \
     || ! awk '
-      $0 == "[plugins.\"computer-use@openai-bundled\"]" \
-        || $0 == "[mcp_servers.computer-use]" \
-        || $0 == "[mcp_servers.node_repl]" \
-        || $0 == "[model_providers.custom]" { emit = 1 }
+      $0 == "[model_providers.custom]" { emit = 1 }
       emit { print }
     ' "$rendered_template" >>"$merged_file"; then
     /bin/rm -rf "$work_dir" || true
@@ -3380,6 +3379,49 @@ install_golden_settings() {
   fi
 }
 
+sync_installed_codex_provider_config() {
+  local database="$1"
+  local config_file="$2"
+  local work_dir
+  local provider_config
+  local config_sql
+  local updated_rows
+
+  # The App rebuilds its first takeover from the Provider snapshot. Keep the
+  # installed preferences there too, while retaining the real upstream rather
+  # than persisting the local listener as an upstream (which creates a loop).
+  if ! work_dir="$(mktemp -d "$(dirname "$database")/.provider-config.XXXXXX")"; then
+    die 'failed to stage the installed Codex provider config'
+    return 1
+  fi
+  provider_config="$work_dir/config.toml"
+  if ! /usr/bin/awk '
+    $0 == "base_url = \"http://127.0.0.1:15721/v1\"" {
+      print "base_url = \"https://aidp.bytedance.net/api/modelhub/online\""
+      replacements++
+      next
+    }
+    { print }
+    END { if (replacements != 1) exit 1 }
+  ' "$config_file" >"$provider_config" || ! /bin/chmod 0600 "$provider_config"; then
+    /bin/rm -rf "$work_dir" || true
+    die 'installed Codex config must contain exactly one canonical ModelHub route'
+    return 1
+  fi
+  config_sql="$(sql_quote "$provider_config")"
+  if ! updated_rows="$(/usr/bin/sqlite3 "$database" "BEGIN IMMEDIATE;
+UPDATE providers SET settings_config=json_set(settings_config, '$.config', CAST(readfile($config_sql) AS TEXT))
+WHERE id='$MODELHUB_PROVIDER_ID' AND app_type='codex';
+SELECT changes();
+COMMIT;")" || [[ "$updated_rows" != '1' ]] \
+    || [[ "$(golden_sqlite_scalar "$database" "SELECT json_extract(settings_config, '$.config')=CAST(readfile($config_sql) AS TEXT) FROM providers WHERE id='$MODELHUB_PROVIDER_ID' AND app_type='codex';")" != '1' ]]; then
+    /bin/rm -rf "$work_dir" || true
+    die 'failed to synchronize installed Codex preferences to the ModelHub provider'
+    return 1
+  fi
+  /bin/rm -rf "$work_dir" || return 1
+}
+
 install_runtime_files() {
   local resources_dir="$1"
   local plist_work_dir
@@ -3438,6 +3480,8 @@ install_runtime_files() {
     "$CC_SWITCH_DATABASE_PATH" \
     "$INSTALL_USER_HOME" \
     || return 1
+  sync_installed_codex_provider_config \
+    "$CC_SWITCH_DATABASE_PATH" "$CODEX_CONFIG_PATH" || return 1
   record_changed_target "$CC_SWITCH_SETTINGS_PATH" || return 1
   install_golden_settings \
     "$resources_dir/golden/settings.json" \
@@ -4505,7 +4549,7 @@ perform_install() {
       return 1
     }
   fi
-  progress 3 8 '下载并校验 R29 安装器、CC Switch 和配置资源'
+  progress 3 8 '下载并校验 R30 安装器、CC Switch 和配置资源'
   if [[ -n "$LOCAL_ASSETS_DIR" ]]; then
     if [[ ! -d "$LOCAL_ASSETS_DIR" || -L "$LOCAL_ASSETS_DIR" ]]; then
       cleanup_transaction_stage || true
