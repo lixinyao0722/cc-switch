@@ -13,7 +13,19 @@ ChatGPT App
 
 官方 CLI 负责 ChatGPT App 的受信进程身份和标准 Responses 协议。CC Switch 只在目标 ModelHub Provider 上转换内部 API 链路字段，不修改 Codex 二进制。
 
-## 安装（ModelHub R30 正式版，2026-12-07）
+## 安装（ModelHub R31 Beta，2026-12-22）
+
+### R31 Beta 浏览器结束标记修复（2026-12-22）
+
+R31 beta 包含 Codex 浏览器 `::browser-complete{...}` 标记误结束修复：代理会在 ModelHub 原生 Responses 响应中补齐 `commentary` phase，并在一次响应只包含该标记时设置 `end_turn=false`，让 Codex 继续采样。修复兼容流式与非流式响应、分片边界和缺失的 `response.output`，仅作用于 Codex 的 ModelHub 非 compact 路由。
+
+这是 GitHub Pre-release，固定标签为 `modelhub-installer-20261222-r31-beta.1`，不更新正式 `latest`。App 版本仍为 3.24.0，使用 ad-hoc 签名且未经 Apple 公证。修复已通过自动化和本地 SSE 夹具验证，未做真实 ModelHub 端到端验证；R30 已知的默认 `gpt-5.6-sol` HTTP 400 / `-1028` 上游模型下线问题仍未解决。
+
+beta 安装命令：
+
+```zsh
+curl -fsSL https://github.com/lixinyao0722/cc-switch/releases/download/modelhub-installer-20261222-r31-beta.1/install.sh | bash -s
+```
 
 ### R30 原生工具配置修复（2026-12-07）
 

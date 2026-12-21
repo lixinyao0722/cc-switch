@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **ModelHub Codex 浏览器结束标记兼容**：在 ModelHub 原生 Responses 响应中识别独立 `::browser-complete{...}` 标记，补齐 `commentary` phase；当一次响应只包含该标记时设置 `end_turn=false`，触发 Codex 继续采样。兼容流式与非流式响应、分片边界和缺失的 `response.output`，并将变更限定在 Codex 的 ModelHub 非 compact 路由内。
 
+## [3.24.0-ModelHub-R31-beta.1] - 2026-12-22
+
+- **Beta 发布**：固定标签 `modelhub-installer-20261222-r31-beta.1`，包含浏览器结束标记修复和 R30 安装配置兼容；仍使用 3.24.0 App，安装器、App 和资源包使用配套 SHA256 校验。这是 GitHub Pre-release，不更新正式 `latest` 和使用文档里的正式入口。
+- **已知问题与验收边界**：App 为 ad-hoc 签名，未经 Apple 公证。浏览器标记修复已通过自动化和本地 SSE 夹具验证，未做真实 ModelHub 端到端验证；R30 已知默认 `gpt-5.6-sol` 可能返回 HTTP 400 / `-1028` 的上游模型下线问题不在本次修复范围内。
+
 ## [3.24.0-ModelHub-R30] - 2026-12-07
 
 - **ModelHub 原生工具配置兼容**：安装器不再固定旧版 Computer Use / Node REPL 启动路径或强制开启 Computer Use 插件，由官方 App 管理原生工具及运行时。默认合并只清理完整匹配旧安装器的 MCP 配置，保留用户插件开关、自定义启动配置与 App 工具设置；安装回滚仍恢复原始文件。
