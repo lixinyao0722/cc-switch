@@ -53,11 +53,17 @@ struct TextSegment {
     marker: bool,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct MarkerTextDecoder {
     pending: String,
     ordinary: bool,
-    fence: Option<String>,
+    fence: Option<Fence>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Fence {
+    marker: char,
+    len: usize,
 }
 
 fn push_segment(segments: &mut Vec<TextSegment>, text: String, marker: bool) {
@@ -147,15 +153,19 @@ impl MarkerTextDecoder {
             return true;
         }
 
-        for fence in ["```", "~~~"] {
-            if fence.starts_with(line) || line.starts_with(fence) {
-                return true;
-            }
+        if let Some(fence) = self.fence {
+            return line.starts_with(fence.marker);
         }
 
-        self.fence.is_none()
-            && (BROWSER_COMPLETE_PREFIX.starts_with(&self.pending)
-                || self.pending.starts_with(BROWSER_COMPLETE_PREFIX))
+        if ["```", "~~~"]
+            .iter()
+            .any(|fence| fence.starts_with(line) || line.starts_with(fence))
+        {
+            return true;
+        }
+
+        BROWSER_COMPLETE_PREFIX.starts_with(&self.pending)
+            || self.pending.starts_with(BROWSER_COMPLETE_PREFIX)
     }
 
     fn flush_line(&mut self, segments: &mut Vec<TextSegment>) {
@@ -163,19 +173,37 @@ impl MarkerTextDecoder {
         let marker = self.fence.is_none() && browser_completion_line(line);
         let trimmed = line.trim_start_matches([' ', '\t']);
 
-        for fence in ["```", "~~~"] {
-            if trimmed.starts_with(fence) {
-                if self.fence.is_none() {
-                    self.fence = Some(fence.to_string());
-                } else if self.fence.as_deref() == Some(fence) {
+        if let Some(fence) = self.fence {
+            if let Some((marker, len)) = fence_prefix(trimmed) {
+                if marker == fence.marker
+                    && len >= fence.len
+                    && trimmed
+                        .chars()
+                        .skip(len)
+                        .all(|c| c == ' ' || c == '\t' || c == '\r')
+                {
                     self.fence = None;
                 }
-                break;
             }
+        } else if let Some((marker, len)) = fence_prefix(trimmed) {
+            self.fence = Some(Fence { marker, len });
         }
 
         let text = std::mem::take(&mut self.pending);
         push_segment(segments, text, marker);
+    }
+}
+
+fn fence_prefix(line: &str) -> Option<(char, usize)> {
+    let marker = line.chars().next()?;
+    if marker != '`' && marker != '~' {
+        return None;
+    }
+    let len = line.chars().take_while(|c| *c == marker).count();
+    if len >= 3 {
+        Some((marker, len))
+    } else {
+        None
     }
 }
 
@@ -237,35 +265,41 @@ fn set_phase(item: &mut Map<String, Value>, phase: Option<&str>) {
     }
 }
 
-fn message_text_part(item: &Value) -> Option<(String, String)> {
+#[derive(Debug, Clone)]
+struct MessageTextPart {
+    part_type: String,
+    text: String,
+    template: Value,
+}
+
+fn assistant_message_parts(item: &Value) -> Option<Vec<MessageTextPart>> {
     if item.get("type").and_then(Value::as_str) != Some("message")
         || item.get("role").and_then(Value::as_str) != Some("assistant")
-        || item.get("phase").and_then(Value::as_str) == Some("commentary")
     {
         return None;
     }
 
     let Some(content) = item.get("content") else {
-        return Some((String::new(), "output_text".to_string()));
+        return Some(Vec::new());
     };
     if content.is_null() {
-        return Some((String::new(), "output_text".to_string()));
+        return Some(Vec::new());
     }
     let parts = content.as_array()?;
-    if parts.is_empty() {
-        return Some((String::new(), "output_text".to_string()));
+    let mut output = Vec::with_capacity(parts.len());
+    for part in parts {
+        let part_type = part.get("type").and_then(Value::as_str)?;
+        if part_type != "output_text" && part_type != "text" {
+            return None;
+        }
+        let text = part.get("text").and_then(Value::as_str)?.to_string();
+        output.push(MessageTextPart {
+            part_type: part_type.to_string(),
+            text,
+            template: part.clone(),
+        });
     }
-    if parts.len() != 1 {
-        return None;
-    }
-
-    let part = &parts[0];
-    let part_type = part.get("type").and_then(Value::as_str)?;
-    if part_type != "output_text" && part_type != "text" {
-        return None;
-    }
-    let text = part.get("text").and_then(Value::as_str)?.to_string();
-    Some((text, part_type.to_string()))
+    Some(output)
 }
 
 fn message_id(item: &Value, upstream_output_index: u64) -> String {
@@ -277,36 +311,70 @@ fn message_id(item: &Value, upstream_output_index: u64) -> String {
 }
 
 fn split_message_item(item: &Value, upstream_output_index: u64) -> Option<Vec<Value>> {
-    let (text, part_type) = message_text_part(item)?;
-    let segments = split_response_markers(&text);
-    if !segments.iter().any(|segment| segment.marker) {
+    if item.get("phase").and_then(Value::as_str) == Some("commentary") {
+        return None;
+    }
+    let parts = assistant_message_parts(item)?;
+    let mut groups: Vec<(bool, Vec<Value>)> = Vec::new();
+    let mut has_marker = false;
+    for part in parts {
+        let segments = split_response_markers(&part.text);
+        if segments.is_empty() {
+            let empty = slice_content_part(&part.template, &part.part_type, "", 0, 0, false);
+            push_content_group(&mut groups, false, empty);
+            continue;
+        }
+        let mut offset = 0usize;
+        let mut unindexed_included = false;
+        for segment in segments {
+            let length = segment.text.chars().count();
+            let start = offset;
+            let end = offset + length;
+            offset = end;
+            let include_unindexed = !segment.marker && !unindexed_included;
+            let content = slice_content_part(
+                &part.template,
+                &part.part_type,
+                &segment.text,
+                start,
+                end,
+                include_unindexed,
+            );
+            if include_unindexed {
+                unindexed_included = true;
+            }
+            if segment.marker {
+                has_marker = true;
+                groups.push((true, vec![content]));
+            } else {
+                push_content_group(&mut groups, false, content);
+            }
+        }
+    }
+    if !has_marker {
         return None;
     }
 
     let base_id = message_id(item, upstream_output_index);
-    let mut items = Vec::with_capacity(segments.len());
-    for (index, segment) in segments.into_iter().enumerate() {
+    let original_phase = item
+        .get("phase")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let mut items = Vec::with_capacity(groups.len());
+    for (index, (marker, content)) in groups.into_iter().enumerate() {
         let mut message = item.clone();
         let id = if index == 0 {
             base_id.clone()
         } else {
             format!("{base_id}{MODELHUB_MESSAGE_ID_SUFFIX}{index}")
         };
-
-        let original_phase = message
-            .get("phase")
-            .and_then(Value::as_str)
-            .map(str::to_string);
         if let Some(object) = message.as_object_mut() {
             object.insert("id".to_string(), Value::String(id));
-            object.insert(
-                "content".to_string(),
-                json!([{ "type": part_type, "text": segment.text }]),
-            );
+            object.insert("content".to_string(), Value::Array(content));
             object.remove("encrypted_content");
             set_phase(
                 object,
-                if segment.marker {
+                if marker {
                     Some("commentary")
                 } else {
                     original_phase.as_deref()
@@ -319,20 +387,103 @@ fn split_message_item(item: &Value, upstream_output_index: u64) -> Option<Vec<Va
     Some(items)
 }
 
+fn push_content_group<T>(groups: &mut Vec<(bool, Vec<T>)>, marker: bool, content: T) {
+    if !marker {
+        if let Some((false, parts)) = groups.last_mut() {
+            parts.push(content);
+            return;
+        }
+    }
+    groups.push((marker, vec![content]));
+}
+
+fn slice_content_part(
+    template: &Value,
+    part_type: &str,
+    text: &str,
+    start_char: usize,
+    end_char: usize,
+    include_unindexed: bool,
+) -> Value {
+    let mut part = template.clone();
+    if let Some(object) = part.as_object_mut() {
+        object.insert("type".to_string(), Value::String(part_type.to_string()));
+        object.insert("text".to_string(), Value::String(text.to_string()));
+        object.remove("logprobs");
+        if let Some(annotations) = template.get("annotations").and_then(Value::as_array) {
+            let sliced = annotations
+                .iter()
+                .filter_map(|annotation| {
+                    slice_annotation(annotation, start_char, end_char, include_unindexed)
+                })
+                .collect::<Vec<_>>();
+            object.insert("annotations".to_string(), Value::Array(sliced));
+        }
+    }
+    part
+}
+
+fn slice_annotation(
+    annotation: &Value,
+    start_char: usize,
+    end_char: usize,
+    include_unindexed: bool,
+) -> Option<Value> {
+    let start = annotation
+        .get("start_index")
+        .and_then(Value::as_u64)
+        .and_then(|value| usize::try_from(value).ok());
+    let end = annotation
+        .get("end_index")
+        .and_then(Value::as_u64)
+        .and_then(|value| usize::try_from(value).ok());
+    match (start, end) {
+        (Some(start), Some(end)) => {
+            let clipped_start = start.max(start_char);
+            let clipped_end = end.min(end_char);
+            if clipped_start >= clipped_end {
+                return None;
+            }
+            let mut sliced = annotation.clone();
+            if let Some(object) = sliced.as_object_mut() {
+                object.insert(
+                    "start_index".to_string(),
+                    json!(clipped_start.saturating_sub(start_char)),
+                );
+                object.insert(
+                    "end_index".to_string(),
+                    json!(clipped_end.saturating_sub(start_char)),
+                );
+            }
+            Some(sliced)
+        }
+        (Some(start), None) if start >= start_char && start < end_char => {
+            let mut sliced = annotation.clone();
+            if let Some(object) = sliced.as_object_mut() {
+                object.insert(
+                    "start_index".to_string(),
+                    json!(start.saturating_sub(start_char)),
+                );
+            }
+            Some(sliced)
+        }
+        (None, Some(end)) if end > start_char && end <= end_char => {
+            let mut sliced = annotation.clone();
+            if let Some(object) = sliced.as_object_mut() {
+                object.insert(
+                    "end_index".to_string(),
+                    json!(end.saturating_sub(start_char)),
+                );
+            }
+            Some(sliced)
+        }
+        _ => include_unindexed.then(|| annotation.clone()),
+    }
+}
+
 fn message_content_text(item: &Value) -> Option<String> {
-    let content = item.get("content")?.as_array()?;
-    let parts = content
-        .iter()
-        .filter_map(|part| {
-            matches!(
-                part.get("type").and_then(Value::as_str),
-                Some("output_text" | "text")
-            )
-            .then(|| part.get("text").and_then(Value::as_str))
-            .flatten()
-        })
-        .collect::<String>();
-    Some(parts)
+    let parts = assistant_message_parts(item)?;
+    Some(parts.into_iter().map(|part| part.text).collect())
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -433,43 +584,79 @@ pub(crate) fn normalize_modelhub_response_body(body: &Bytes) -> Option<Bytes> {
     serde_json::to_vec(&value).ok().map(Bytes::from)
 }
 
+#[derive(Debug, Clone)]
+struct ActivePart {
+    part_type: String,
+    template: Value,
+    decoder: MarkerTextDecoder,
+    seen_text: bool,
+    char_offset: usize,
+    unindexed_included: bool,
+    annotations: Vec<Value>,
+    finished: bool,
+}
+
+impl ActivePart {
+    fn merge_annotations(&mut self, values: &[Value]) {
+        for annotation in values {
+            if !self.annotations.contains(annotation) {
+                self.annotations.push(annotation.clone());
+            }
+        }
+    }
+
+    fn template_with_annotations(&self) -> Value {
+        let mut template = self.template.clone();
+        if !self.annotations.is_empty() {
+            if let Some(object) = template.as_object_mut() {
+                object.insert(
+                    "annotations".to_string(),
+                    Value::Array(self.annotations.clone()),
+                );
+            }
+        }
+        template
+    }
+}
+
 #[derive(Debug)]
-struct OpenMessageSegment {
+struct OpenContentPart {
+    upstream_part: usize,
+    start_char: usize,
+    include_unindexed: bool,
+    text: String,
+}
+
+#[derive(Debug)]
+struct OpenMessageItem {
     item_id: String,
     output_index: u64,
     phase: Option<String>,
     marker: bool,
-    text: String,
+    parts: Vec<OpenContentPart>,
 }
 
 #[derive(Debug)]
 struct ActiveMessage {
     upstream_item_id: String,
     base_item_id: String,
-    part_type: String,
     template: Value,
     done_item: Option<Value>,
     original_phase: Option<String>,
     first_output_index: u64,
     segments_opened: usize,
-    current: Option<OpenMessageSegment>,
-    decoder: MarkerTextDecoder,
+    current: Option<OpenMessageItem>,
+    parts: BTreeMap<usize, ActivePart>,
     saw_marker: bool,
-    seen_text: bool,
+    done_items: Vec<Value>,
 }
 
 impl ActiveMessage {
-    fn new(
-        upstream_output_index: u64,
-        item: &Value,
-        part_type: String,
-        first_output_index: u64,
-    ) -> Self {
+    fn new(upstream_output_index: u64, item: &Value, first_output_index: u64) -> Self {
         let base_item_id = message_id(item, upstream_output_index);
         Self {
             upstream_item_id: base_item_id.clone(),
             base_item_id,
-            part_type,
             template: item.clone(),
             done_item: None,
             original_phase: item
@@ -479,60 +666,158 @@ impl ActiveMessage {
             first_output_index,
             segments_opened: 0,
             current: None,
-            decoder: MarkerTextDecoder::default(),
+            parts: BTreeMap::new(),
             saw_marker: false,
-            seen_text: false,
+            done_items: Vec::new(),
         }
     }
 
-    fn feed_text(&mut self, text: &str, next_output_index: &mut u64) -> Vec<Bytes> {
+    fn ensure_part(&mut self, content_index: usize, template: Option<&Value>) -> &mut ActivePart {
+        self.parts.entry(content_index).or_insert_with(|| {
+            let template = template
+                .cloned()
+                .unwrap_or_else(|| json!({ "type": "output_text", "text": "", "annotations": [] }));
+            let part_type = template
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("output_text")
+                .to_string();
+            let mut annotations = Vec::new();
+            if let Some(values) = template.get("annotations").and_then(Value::as_array) {
+                for annotation in values {
+                    if !annotations.contains(annotation) {
+                        annotations.push(annotation.clone());
+                    }
+                }
+            }
+            ActivePart {
+                part_type,
+                template,
+                decoder: MarkerTextDecoder::default(),
+                seen_text: false,
+                char_offset: 0,
+                unindexed_included: false,
+                annotations,
+                finished: false,
+            }
+        });
+        if let Some(template) = template {
+            let part = self.parts.get_mut(&content_index).expect("active part");
+            if let Some(part_type) = template.get("type").and_then(Value::as_str) {
+                part.part_type = part_type.to_string();
+            }
+            part.template = template.clone();
+            if let Some(annotations) = template.get("annotations").and_then(Value::as_array) {
+                part.merge_annotations(annotations);
+            }
+        }
+        self.parts.get_mut(&content_index).expect("active part")
+    }
+
+    fn feed_text(
+        &mut self,
+        content_index: usize,
+        text: &str,
+        next_output_index: &mut u64,
+    ) -> Vec<Bytes> {
         if text.is_empty() {
             return Vec::new();
         }
-        self.seen_text = true;
-        let segments = self.decoder.feed(text);
-        self.apply_segments(segments, next_output_index)
+        let segments = {
+            let part = self.ensure_part(content_index, None);
+            part.seen_text = true;
+            part.decoder.feed(text)
+        };
+        self.apply_segments(content_index, segments, next_output_index)
     }
 
     fn apply_segments(
         &mut self,
+        content_index: usize,
         segments: Vec<TextSegment>,
         next_output_index: &mut u64,
     ) -> Vec<Bytes> {
         let mut events = Vec::new();
 
         for segment in segments {
-            let needs_boundary = if segment.marker {
-                self.current.is_some()
-            } else {
-                self.current.as_ref().is_some_and(|current| current.marker)
-            };
+            let needs_boundary = self
+                .current
+                .as_ref()
+                .is_some_and(|current| segment.marker || current.marker);
             if needs_boundary {
-                self.saw_marker |= segment.marker;
                 events.extend(self.close_current());
             }
             if self.current.is_none() {
-                events.extend(self.open_segment(segment.marker, next_output_index));
+                events.extend(self.open_item(segment.marker, next_output_index));
             }
 
-            let current = self.current.as_mut().expect("message segment is open");
-            current.text.push_str(&segment.text);
+            let existing_local_index = self.current.as_ref().and_then(|current| {
+                current
+                    .parts
+                    .iter()
+                    .rposition(|part| part.upstream_part == content_index)
+            });
+            let local_content_index = if let Some(existing_index) = existing_local_index {
+                existing_index
+            } else {
+                let (start_char, include_unindexed) = {
+                    let part = self.ensure_part(content_index, None);
+                    let include_unindexed = !segment.marker && !part.unindexed_included;
+                    if include_unindexed {
+                        part.unindexed_included = true;
+                    }
+                    (part.char_offset, include_unindexed)
+                };
+                let part_type = self
+                    .parts
+                    .get(&content_index)
+                    .map(|part| part.part_type.clone())
+                    .unwrap_or_else(|| "output_text".to_string());
+                let current = self.current.as_ref().expect("message item is open");
+                let local_content_index = current.parts.len();
+                events.push(sse_event(
+                    "response.content_part.added",
+                    json!({
+                        "type": "response.content_part.added",
+                        "item_id": current.item_id,
+                        "output_index": current.output_index,
+                        "content_index": local_content_index,
+                        "part": { "type": part_type, "text": "", "annotations": [] },
+                    }),
+                ));
+                let current = self.current.as_mut().expect("message item is open");
+                current.parts.push(OpenContentPart {
+                    upstream_part: content_index,
+                    start_char,
+                    include_unindexed,
+                    text: String::new(),
+                });
+                local_content_index
+            };
+
+            let char_length = segment.text.chars().count();
+            let current = self.current.as_mut().expect("message item is open");
+            current.parts[local_content_index]
+                .text
+                .push_str(&segment.text);
             events.push(sse_event(
                 "response.output_text.delta",
                 json!({
                     "type": "response.output_text.delta",
                     "item_id": current.item_id,
                     "output_index": current.output_index,
-                    "content_index": 0,
+                    "content_index": local_content_index,
                     "delta": segment.text,
                 }),
             ));
+            let part = self.ensure_part(content_index, None);
+            part.char_offset = part.char_offset.saturating_add(char_length);
         }
 
         events
     }
 
-    fn open_segment(&mut self, marker: bool, next_output_index: &mut u64) -> Vec<Bytes> {
+    fn open_item(&mut self, marker: bool, next_output_index: &mut u64) -> Vec<Bytes> {
         let output_index = if self.segments_opened == 0 {
             self.first_output_index
         } else {
@@ -553,7 +838,6 @@ impl ActiveMessage {
         } else {
             self.original_phase.clone()
         };
-        let part_type = self.part_type.clone();
 
         let mut item = self.template.clone();
         if let Some(object) = item.as_object_mut() {
@@ -575,34 +859,22 @@ impl ActiveMessage {
             self.saw_marker = true;
         }
         self.segments_opened += 1;
-        self.current = Some(OpenMessageSegment {
+        self.current = Some(OpenMessageItem {
             item_id: item_id.clone(),
             output_index,
             phase,
             marker,
-            text: String::new(),
+            parts: Vec::new(),
         });
 
-        vec![
-            sse_event(
-                "response.output_item.added",
-                json!({
-                    "type": "response.output_item.added",
-                    "output_index": output_index,
-                    "item": item,
-                }),
-            ),
-            sse_event(
-                "response.content_part.added",
-                json!({
-                    "type": "response.content_part.added",
-                    "item_id": item_id,
-                    "output_index": output_index,
-                    "content_index": 0,
-                    "part": { "type": part_type, "text": "" },
-                }),
-            ),
-        ]
+        vec![sse_event(
+            "response.output_item.added",
+            json!({
+                "type": "response.output_item.added",
+                "output_index": output_index,
+                "item": item,
+            }),
+        )]
     }
 
     fn close_current(&mut self) -> Vec<Bytes> {
@@ -610,7 +882,6 @@ impl ActiveMessage {
             return Vec::new();
         };
 
-        let unsplit = !self.saw_marker && self.segments_opened == 1;
         let done_status = self
             .done_item
             .as_ref()
@@ -618,64 +889,76 @@ impl ActiveMessage {
             .and_then(Value::as_str)
             .unwrap_or("completed")
             .to_string();
+        let mut events = Vec::new();
+        let mut final_contents = Vec::with_capacity(current.parts.len());
+        for (local_index, part) in current.parts.iter().enumerate() {
+            let part_type = self
+                .parts
+                .get(&part.upstream_part)
+                .map(|source| source.part_type.clone())
+                .unwrap_or_else(|| "output_text".to_string());
+            let template = self
+                .parts
+                .get(&part.upstream_part)
+                .map(ActivePart::template_with_annotations)
+                .unwrap_or_else(|| json!({ "type": part_type, "text": "", "annotations": [] }));
+            let end_char = part.start_char.saturating_add(part.text.chars().count());
+            let final_content = slice_content_part(
+                &template,
+                &part_type,
+                &part.text,
+                part.start_char,
+                end_char,
+                part.include_unindexed,
+            );
+            events.push(sse_event(
+                "response.output_text.done",
+                json!({
+                    "type": "response.output_text.done",
+                    "item_id": current.item_id,
+                    "output_index": current.output_index,
+                    "content_index": local_index,
+                    "text": part.text,
+                }),
+            ));
+            events.push(sse_event(
+                "response.content_part.done",
+                json!({
+                    "type": "response.content_part.done",
+                    "item_id": current.item_id,
+                    "output_index": current.output_index,
+                    "content_index": local_index,
+                    "part": final_content,
+                }),
+            ));
+            final_contents.push(final_content);
+        }
         let mut item = self
             .done_item
             .clone()
             .unwrap_or_else(|| self.template.clone());
         if let Some(object) = item.as_object_mut() {
             object.insert("id".to_string(), Value::String(current.item_id.clone()));
-            if !unsplit {
-                let part_type = self.part_type.clone();
-                object.insert("type".to_string(), Value::String("message".to_string()));
-                object.insert("role".to_string(), Value::String("assistant".to_string()));
-                object.insert("status".to_string(), Value::String(done_status));
-                object.insert(
-                    "content".to_string(),
-                    json!([{ "type": part_type, "text": current.text }]),
-                );
+            object.insert("type".to_string(), Value::String("message".to_string()));
+            object.insert("role".to_string(), Value::String("assistant".to_string()));
+            object.insert("status".to_string(), Value::String(done_status));
+            object.insert("content".to_string(), Value::Array(final_contents));
+            set_phase(object, current.phase.as_deref());
+            if self.saw_marker || self.segments_opened > 1 || current.parts.len() > 1 {
                 object.remove("encrypted_content");
-                set_phase(object, current.phase.as_deref());
-            } else if self.done_item.is_none() {
-                object.insert("status".to_string(), Value::String(done_status));
-                let part_type = self.part_type.clone();
-                object.insert(
-                    "content".to_string(),
-                    json!([{ "type": part_type, "text": current.text }]),
-                );
             }
         }
+        self.done_items.push(item.clone());
 
-        let part_type = self.part_type.clone();
-        vec![
-            sse_event(
-                "response.output_text.done",
-                json!({
-                    "type": "response.output_text.done",
-                    "item_id": current.item_id,
-                    "output_index": current.output_index,
-                    "content_index": 0,
-                    "text": current.text,
-                }),
-            ),
-            sse_event(
-                "response.content_part.done",
-                json!({
-                    "type": "response.content_part.done",
-                    "item_id": current.item_id,
-                    "output_index": current.output_index,
-                    "content_index": 0,
-                    "part": { "type": part_type, "text": current.text },
-                }),
-            ),
-            sse_event(
-                "response.output_item.done",
-                json!({
-                    "type": "response.output_item.done",
-                    "output_index": current.output_index,
-                    "item": item,
-                }),
-            ),
-        ]
+        events.push(sse_event(
+            "response.output_item.done",
+            json!({
+                "type": "response.output_item.done",
+                "output_index": current.output_index,
+                "item": item,
+            }),
+        ));
+        events
     }
 
     fn finish(&mut self, done_item: Option<Value>, next_output_index: &mut u64) -> Vec<Bytes> {
@@ -684,28 +967,99 @@ impl ActiveMessage {
             self.done_item = done_item;
         }
 
-        if !self.seen_text {
-            let text = self
-                .done_item
-                .as_ref()
-                .and_then(message_text_part)
-                .map(|(text, _)| text)
-                .filter(|text| !text.is_empty());
-            if let Some(text) = text {
-                events.extend(self.feed_text(&text, next_output_index));
+        if let Some(content) = self
+            .done_item
+            .as_ref()
+            .and_then(|item| item.get("content"))
+            .and_then(Value::as_array)
+            .cloned()
+        {
+            for (content_index, part) in content.iter().enumerate() {
+                self.ensure_part(content_index, Some(part));
+                let text = part.get("text").and_then(Value::as_str).unwrap_or_default();
+                let unseen = self
+                    .parts
+                    .get(&content_index)
+                    .is_some_and(|part| !part.seen_text);
+                if unseen && !text.is_empty() {
+                    events.extend(self.feed_text(content_index, text, next_output_index));
+                }
             }
         }
 
-        let pending = self.decoder.finish();
-        events.extend(self.apply_segments(pending, next_output_index));
+        let indexes = self.parts.keys().copied().collect::<Vec<_>>();
+        for content_index in indexes {
+            let segments = {
+                let part = self.parts.get_mut(&content_index).expect("active part");
+                if part.finished {
+                    Vec::new()
+                } else {
+                    part.finished = true;
+                    part.decoder.finish()
+                }
+            };
+            events.extend(self.apply_segments(content_index, segments, next_output_index));
+        }
         events.extend(self.close_current());
 
         if self.segments_opened == 0 {
-            events.extend(self.open_segment(false, next_output_index));
+            self.ensure_part(0, None);
+            events.extend(self.open_item(false, next_output_index));
+            let current = self.current.as_mut().expect("message item is open");
+            current.parts.push(OpenContentPart {
+                upstream_part: 0,
+                start_char: 0,
+                include_unindexed: true,
+                text: String::new(),
+            });
             events.extend(self.close_current());
         }
 
         events
+    }
+
+    fn add_annotations(&mut self, content_index: usize, annotations: &[Value]) {
+        self.ensure_part(content_index, None)
+            .merge_annotations(annotations);
+    }
+
+    fn remap_annotation(
+        &self,
+        content_index: usize,
+        annotation: &Value,
+        annotation_index: Option<u64>,
+    ) -> Vec<Bytes> {
+        let Some(current) = self.current.as_ref() else {
+            return Vec::new();
+        };
+        let Some((local_index, part)) = current
+            .parts
+            .iter()
+            .enumerate()
+            .find(|(_, part)| part.upstream_part == content_index)
+        else {
+            return Vec::new();
+        };
+        let end_char = part.start_char.saturating_add(part.text.chars().count());
+        let Some(sliced) = slice_annotation(
+            annotation,
+            part.start_char,
+            end_char,
+            part.include_unindexed,
+        ) else {
+            return Vec::new();
+        };
+        let mut event = json!({
+            "type": "response.output_text.annotation.added",
+            "item_id": current.item_id,
+            "output_index": current.output_index,
+            "content_index": local_index,
+            "annotation": sliced,
+        });
+        if let Some(index) = annotation_index {
+            event["annotation_index"] = json!(index);
+        }
+        vec![sse_event("response.output_text.annotation.added", event)]
     }
 }
 
@@ -715,7 +1069,8 @@ struct ModelhubResponseRewriter {
     output_indexes: HashMap<u64, u64>,
     active_messages: BTreeMap<u64, ActiveMessage>,
     active_by_item_id: HashMap<String, u64>,
-    observed_continuation: BrowserMarkerContinuation,
+    rewritten_messages: BTreeMap<u64, Vec<Value>>,
+    emitted_output: Vec<Value>,
 }
 
 impl ModelhubResponseRewriter {
@@ -756,6 +1111,11 @@ impl ModelhubResponseRewriter {
             if let Some(object) = event.as_object_mut() {
                 object.insert("output_index".to_string(), json!(mapped));
             }
+            if kind == "response.output_item.done" {
+                if let Some(item) = event.get("item") {
+                    self.emitted_output.push(item.clone());
+                }
+            }
             sse_event(kind, event)
         } else {
             raw
@@ -770,6 +1130,9 @@ impl ModelhubResponseRewriter {
         let mut next_output_index = self.next_output_index;
         let events = message.finish(done_item, &mut next_output_index);
         self.next_output_index = next_output_index;
+        self.rewritten_messages
+            .insert(upstream_index, message.done_items.clone());
+        self.emitted_output.extend(message.done_items);
         events
     }
 
@@ -808,23 +1171,10 @@ impl ModelhubResponseRewriter {
             return vec![raw];
         }
 
-        if kind == "response.output_item.done" {
-            if let Some(item) = event.get("item").cloned() {
-                let upstream_index = event
-                    .get("output_index")
-                    .and_then(Value::as_u64)
-                    .unwrap_or_default();
-                if let Some(parts) = split_message_item(&item, upstream_index) {
-                    self.observed_continuation.observe_items(parts.iter());
-                } else {
-                    self.observed_continuation.observe_item(&item);
-                }
-            }
-        }
-
         match kind.as_str() {
             "response.created" => {
-                self.observed_continuation = BrowserMarkerContinuation::default();
+                self.rewritten_messages.clear();
+                self.emitted_output.clear();
                 vec![raw]
             }
             "response.output_item.added" => {
@@ -834,16 +1184,28 @@ impl ModelhubResponseRewriter {
                 let Some(item) = event.get("item") else {
                     return vec![raw];
                 };
-                if let Some((initial_text, part_type)) = message_text_part(item) {
+                if item.get("type").and_then(Value::as_str) == Some("message")
+                    && item.get("role").and_then(Value::as_str) == Some("assistant")
+                    && item.get("phase").and_then(Value::as_str) != Some("commentary")
+                {
                     let first_output_index = self.map_output_index(upstream_index);
-                    let mut active =
-                        ActiveMessage::new(upstream_index, item, part_type, first_output_index);
+                    let mut active = ActiveMessage::new(upstream_index, item, first_output_index);
                     let upstream_item_id = active.upstream_item_id.clone();
                     let mut events = Vec::new();
-                    if !initial_text.is_empty() {
-                        let mut next_output_index = self.next_output_index;
-                        events.extend(active.feed_text(&initial_text, &mut next_output_index));
-                        self.next_output_index = next_output_index;
+                    if let Some(content) = item.get("content").and_then(Value::as_array) {
+                        for (content_index, part) in content.iter().enumerate() {
+                            active.ensure_part(content_index, Some(part));
+                            let text = part.get("text").and_then(Value::as_str).unwrap_or_default();
+                            if !text.is_empty() {
+                                let mut next_output_index = self.next_output_index;
+                                events.extend(active.feed_text(
+                                    content_index,
+                                    text,
+                                    &mut next_output_index,
+                                ));
+                                self.next_output_index = next_output_index;
+                            }
+                        }
                     }
                     self.active_by_item_id
                         .insert(upstream_item_id, upstream_index);
@@ -852,8 +1214,46 @@ impl ModelhubResponseRewriter {
                 }
                 vec![self.pass_event(&kind, event, raw)]
             }
+            "response.content_part.added" => {
+                if let Some(index) = self.active_message_index(&event) {
+                    let content_index = event
+                        .get("content_index")
+                        .and_then(Value::as_u64)
+                        .unwrap_or_default() as usize;
+                    let part = event.get("part").cloned();
+                    let mut next_output_index = self.next_output_index;
+                    let message = self
+                        .active_messages
+                        .get_mut(&index)
+                        .expect("active message exists");
+                    message.ensure_part(content_index, part.as_ref());
+                    if let Some(text) = part
+                        .as_ref()
+                        .and_then(|part| part.get("text"))
+                        .and_then(Value::as_str)
+                        .filter(|text| !text.is_empty())
+                    {
+                        let unseen = message
+                            .parts
+                            .get(&content_index)
+                            .is_some_and(|part| !part.seen_text);
+                        if unseen {
+                            let events =
+                                message.feed_text(content_index, text, &mut next_output_index);
+                            self.next_output_index = next_output_index;
+                            return events;
+                        }
+                    }
+                    return Vec::new();
+                }
+                vec![self.pass_event(&kind, event, raw)]
+            }
             "response.output_text.delta" => {
                 if let Some(index) = self.active_message_index(&event) {
+                    let content_index = event
+                        .get("content_index")
+                        .and_then(Value::as_u64)
+                        .unwrap_or_default() as usize;
                     let delta = event
                         .get("delta")
                         .and_then(Value::as_str)
@@ -864,7 +1264,7 @@ impl ModelhubResponseRewriter {
                         .active_messages
                         .get_mut(&index)
                         .expect("active message exists")
-                        .feed_text(&delta, &mut next_output_index);
+                        .feed_text(content_index, &delta, &mut next_output_index);
                     self.next_output_index = next_output_index;
                     return events;
                 }
@@ -872,39 +1272,95 @@ impl ModelhubResponseRewriter {
             }
             "response.output_text.done" => {
                 if let Some(index) = self.active_message_index(&event) {
-                    if let Some(text) = event.get("text").and_then(Value::as_str) {
-                        let mut next_output_index = self.next_output_index;
-                        let message = self
-                            .active_messages
-                            .get_mut(&index)
-                            .expect("active message exists");
-                        if !message.seen_text && !text.is_empty() {
-                            let events = message.feed_text(text, &mut next_output_index);
-                            self.next_output_index = next_output_index;
-                            return events;
-                        }
+                    let content_index = event
+                        .get("content_index")
+                        .and_then(Value::as_u64)
+                        .unwrap_or_default() as usize;
+                    let text = event
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let mut next_output_index = self.next_output_index;
+                    let message = self
+                        .active_messages
+                        .get_mut(&index)
+                        .expect("active message exists");
+                    message.ensure_part(content_index, None);
+                    if let Some(annotations) = event.get("annotations").and_then(Value::as_array) {
+                        message.add_annotations(content_index, annotations);
+                    }
+                    let unseen = message
+                        .parts
+                        .get(&content_index)
+                        .is_some_and(|part| !part.seen_text);
+                    if unseen && !text.is_empty() {
+                        let events =
+                            message.feed_text(content_index, &text, &mut next_output_index);
+                        self.next_output_index = next_output_index;
+                        return events;
                     }
                     return Vec::new();
                 }
                 vec![self.pass_event(&kind, event, raw)]
             }
-            "response.content_part.added" | "response.content_part.done" => {
+            "response.content_part.done" => {
                 if let Some(index) = self.active_message_index(&event) {
-                    if let Some(text) = event
-                        .pointer("/part/text")
-                        .and_then(Value::as_str)
-                        .filter(|text| !text.is_empty())
+                    let content_index = event
+                        .get("content_index")
+                        .and_then(Value::as_u64)
+                        .unwrap_or_default() as usize;
+                    let part = event.get("part").cloned();
+                    let mut next_output_index = self.next_output_index;
+                    let message = self
+                        .active_messages
+                        .get_mut(&index)
+                        .expect("active message exists");
+                    message.ensure_part(content_index, part.as_ref());
+                    if let Some(annotations) = part
+                        .as_ref()
+                        .and_then(|part| part.get("annotations"))
+                        .and_then(Value::as_array)
                     {
-                        let mut next_output_index = self.next_output_index;
+                        message.add_annotations(content_index, annotations);
+                    }
+                    let text = part
+                        .as_ref()
+                        .and_then(|part| part.get("text"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let unseen = message
+                        .parts
+                        .get(&content_index)
+                        .is_some_and(|part| !part.seen_text);
+                    if unseen && !text.is_empty() {
+                        let events = message.feed_text(content_index, text, &mut next_output_index);
+                        self.next_output_index = next_output_index;
+                        return events;
+                    }
+                    return Vec::new();
+                }
+                vec![self.pass_event(&kind, event, raw)]
+            }
+            "response.output_text.annotation.added" => {
+                if let Some(index) = self.active_message_index(&event) {
+                    let content_index = event
+                        .get("content_index")
+                        .and_then(Value::as_u64)
+                        .unwrap_or_default() as usize;
+                    let annotation = event.get("annotation").cloned();
+                    let annotation_index = event.get("annotation_index").and_then(Value::as_u64);
+                    if let Some(annotation) = annotation {
                         let message = self
                             .active_messages
                             .get_mut(&index)
                             .expect("active message exists");
-                        if !message.seen_text {
-                            let events = message.feed_text(text, &mut next_output_index);
-                            self.next_output_index = next_output_index;
-                            return events;
-                        }
+                        message.add_annotations(content_index, std::slice::from_ref(&annotation));
+                        return message.remap_annotation(
+                            content_index,
+                            &annotation,
+                            annotation_index,
+                        );
                     }
                     return Vec::new();
                 }
@@ -915,29 +1371,22 @@ impl ModelhubResponseRewriter {
                     let done_item = event.get("item").cloned();
                     return self.finish_message(index, done_item);
                 }
-                if let Some(done_item) = event.get("item") {
-                    if let Some((text, part_type)) = message_text_part(done_item) {
-                        let has_marker = split_response_markers(&text)
-                            .iter()
-                            .any(|segment| segment.marker);
-                        if has_marker {
-                            let upstream_index = event
-                                .get("output_index")
-                                .and_then(Value::as_u64)
-                                .unwrap_or_default();
-                            let first_output_index = self.map_output_index(upstream_index);
-                            let mut active = ActiveMessage::new(
-                                upstream_index,
-                                done_item,
-                                part_type,
-                                first_output_index,
-                            );
-                            let mut next_output_index = self.next_output_index;
-                            let events =
-                                active.finish(Some(done_item.clone()), &mut next_output_index);
-                            self.next_output_index = next_output_index;
-                            return events;
-                        }
+                if let Some(done_item) = event.get("item").cloned() {
+                    let upstream_index = event
+                        .get("output_index")
+                        .and_then(Value::as_u64)
+                        .unwrap_or_default();
+                    if split_message_item(&done_item, upstream_index).is_some() {
+                        let first_output_index = self.map_output_index(upstream_index);
+                        let mut active =
+                            ActiveMessage::new(upstream_index, &done_item, first_output_index);
+                        let mut next_output_index = self.next_output_index;
+                        let events = active.finish(Some(done_item), &mut next_output_index);
+                        self.next_output_index = next_output_index;
+                        self.rewritten_messages
+                            .insert(upstream_index, active.done_items.clone());
+                        self.emitted_output.extend(active.done_items);
+                        return events;
                     }
                 }
                 vec![self.pass_event(&kind, event, raw)]
@@ -964,18 +1413,67 @@ impl ModelhubResponseRewriter {
                     events.extend(self.finish_message(index, done_item));
                 }
 
-                let _ = event.get_mut("response").is_some_and(|response| {
-                    normalize_modelhub_response_output_with_observed(
+                let normalized = event.get_mut("response").is_some_and(|response| {
+                    apply_rewritten_response_output(
                         response,
-                        self.observed_continuation,
+                        &self.rewritten_messages,
+                        &self.emitted_output,
                     )
                 });
+                if normalized {
+                    let observed_output = event
+                        .pointer("/response/output")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    let mut observed = BrowserMarkerContinuation::default();
+                    observed.observe_items(observed_output.iter());
+                    if observed.should_continue() {
+                        if let Some(response) =
+                            event.get_mut("response").and_then(Value::as_object_mut)
+                        {
+                            response.insert("end_turn".to_string(), Value::Bool(false));
+                        }
+                    }
+                }
                 events.push(sse_event(&kind, event));
                 events
             }
             _ => vec![self.pass_event(&kind, event, raw)],
         }
     }
+}
+
+fn apply_rewritten_response_output(
+    response: &mut Value,
+    rewritten_messages: &BTreeMap<u64, Vec<Value>>,
+    emitted_output: &[Value],
+) -> bool {
+    let mut changed = false;
+    if let Some(output) = response.get_mut("output").and_then(Value::as_array_mut) {
+        let original = std::mem::take(output);
+        if original.is_empty() && !emitted_output.is_empty() {
+            *output = emitted_output.to_vec();
+            changed = true;
+        } else {
+            let mut normalized = Vec::with_capacity(original.len());
+            for (index, item) in original.into_iter().enumerate() {
+                if let Some(parts) = rewritten_messages.get(&(index as u64)) {
+                    normalized.extend(parts.iter().cloned());
+                    changed = true;
+                } else {
+                    normalized.push(item);
+                }
+            }
+            *output = normalized;
+        }
+    } else if !emitted_output.is_empty() {
+        if let Some(object) = response.as_object_mut() {
+            object.insert("output".to_string(), Value::Array(emitted_output.to_vec()));
+            changed = true;
+        }
+    }
+    changed | normalize_modelhub_response_output(response)
 }
 
 /// Wrap a native ModelHub Responses SSE stream and add the missing phase for
@@ -1226,6 +1724,18 @@ mod tests {
     }
 
     #[test]
+    fn marker_parser_keeps_long_fence_open_for_shorter_backticks() {
+        let text = format!("````text\n```\n{MARKER}\n````");
+        assert_eq!(
+            split_response_markers(&text),
+            vec![TextSegment {
+                text,
+                marker: false,
+            }]
+        );
+    }
+
+    #[test]
     fn escaped_quoted_braces_are_one_marker() {
         let marker = "::browser-complete{title=\"Verified } \\\"quoted\\\" title\"}";
         let segments = split_response_markers(&format!("{marker}Answer"));
@@ -1267,6 +1777,61 @@ mod tests {
         assert_eq!(output.len(), 1);
         assert_eq!(output[0]["phase"], "commentary");
         assert_eq!(response["end_turn"], false);
+    }
+
+    #[test]
+    fn non_streaming_multiple_parts_preserve_marker_and_citation_ranges() {
+        let marker_text = format!("{MARKER}\n");
+        let answer = "The answer.";
+        let mut item = message_item("", None);
+        item["content"] = json!([
+            { "type": "output_text", "text": marker_text },
+            {
+                "type": "output_text",
+                "text": answer,
+                "annotations": [{
+                    "type": "url_citation",
+                    "start_index": 4,
+                    "end_index": 10,
+                    "url": "https://example.com"
+                }]
+            }
+        ]);
+        let mut response = json!({"status": "completed", "output": [item]});
+        assert!(normalize_modelhub_response_output(&mut response));
+        let output = response["output"].as_array().unwrap();
+        assert_eq!(output.len(), 2);
+        assert_eq!(output[0]["phase"], "commentary");
+        assert_eq!(output[0]["content"][0]["text"], marker_text);
+        assert_eq!(output[1]["content"][0]["text"], answer);
+        assert_eq!(output[1]["content"][0]["annotations"][0]["start_index"], 4);
+        assert_eq!(output[1]["content"][0]["annotations"][0]["end_index"], 10);
+    }
+
+    #[test]
+    fn non_streaming_single_part_splits_marker_and_remaps_citation_range() {
+        let text = format!("Prefix\n{MARKER}\nThe answer.");
+        let marker_end = "Prefix\n".len() + MARKER.len() + 1;
+        let mut item = message_item("", None);
+        item["content"] = json!([{
+            "type": "output_text",
+            "text": text,
+            "annotations": [{
+                "type": "url_citation",
+                "start_index": marker_end + 4,
+                "end_index": marker_end + 10,
+                "url": "https://example.com"
+            }]
+        }]);
+        let mut response = json!({"status": "completed", "output": [item]});
+        assert!(normalize_modelhub_response_output(&mut response));
+        let output = response["output"].as_array().unwrap();
+        assert_eq!(output.len(), 3);
+        assert_eq!(output[0]["content"][0]["text"], "Prefix\n");
+        assert_eq!(output[1]["phase"], "commentary");
+        assert_eq!(output[2]["content"][0]["text"], "The answer.");
+        assert_eq!(output[2]["content"][0]["annotations"][0]["start_index"], 4);
+        assert_eq!(output[2]["content"][0]["annotations"][0]["end_index"], 10);
     }
 
     #[tokio::test]
@@ -1337,6 +1902,22 @@ mod tests {
         assert_eq!(done_items[0]["phase"], "commentary");
         assert_eq!(done_items[0]["content"][0]["text"], MARKER);
         assert_eq!(done_items[1]["content"][0]["text"], "Answer");
+    }
+
+    #[tokio::test]
+    async fn stream_scans_text_only_present_in_completed_output() {
+        let text = format!("{MARKER}\nAnswer");
+        let done_item = message_item(&text, None);
+        let sse = event(completed_event(json!([done_item])));
+        let events = transform_with_chunks(&sse, &[]).await.remove(0);
+        let completed = events
+            .iter()
+            .find(|event| event["type"] == "response.completed")
+            .unwrap();
+        let output = completed["response"]["output"].as_array().unwrap();
+        assert_eq!(output.len(), 2);
+        assert_eq!(output[0]["phase"], "commentary");
+        assert_eq!(output[1]["content"][0]["text"], "Answer");
     }
 
     #[tokio::test]
@@ -1413,6 +1994,150 @@ mod tests {
             assert_eq!(output[1]["id"], "msg_upstream__mh1");
             assert_eq!(output[2]["id"], "msg_upstream__mh2");
         }
+    }
+
+    #[tokio::test]
+    async fn stream_preserves_multiple_parts_and_citation_ranges() {
+        let marker_text = format!("{MARKER}\n");
+        let answer = "The answer.";
+        let done_item = json!({
+            "id": "msg_upstream",
+            "type": "message",
+            "role": "assistant",
+            "status": "completed",
+            "content": [
+                { "type": "output_text", "text": marker_text },
+                {
+                    "type": "output_text",
+                    "text": answer,
+                    "annotations": [{
+                        "type": "url_citation",
+                        "start_index": 4,
+                        "end_index": 10,
+                        "url": "https://example.com"
+                    }]
+                }
+            ]
+        });
+        let mut added = message_item("", None);
+        added["status"] = json!("in_progress");
+        added["content"] = json!([]);
+        let mut sse = String::new();
+        sse.push_str(&event(json!({
+            "type": "response.created",
+            "response": { "id": "resp_upstream" }
+        })));
+        sse.push_str(&event(json!({
+            "type": "response.output_item.added",
+            "output_index": 0,
+            "item": added,
+        })));
+        sse.push_str(&event(json!({
+            "type": "response.output_text.delta",
+            "item_id": "msg_upstream",
+            "output_index": 0,
+            "content_index": 0,
+            "delta": marker_text,
+        })));
+        sse.push_str(&event(json!({
+            "type": "response.output_text.delta",
+            "item_id": "msg_upstream",
+            "output_index": 0,
+            "content_index": 1,
+            "delta": answer,
+        })));
+        sse.push_str(&event(json!({
+            "type": "response.output_text.annotation.added",
+            "item_id": "msg_upstream",
+            "output_index": 0,
+            "content_index": 1,
+            "annotation_index": 0,
+            "annotation": {
+                "type": "url_citation",
+                "start_index": 4,
+                "end_index": 10,
+                "url": "https://example.com"
+            }
+        })));
+        sse.push_str(&event(json!({
+            "type": "response.output_item.done",
+            "output_index": 0,
+            "item": done_item,
+        })));
+        sse.push_str(&event(completed_event(json!([done_item]))));
+
+        let events = transform_with_chunks(&sse, &[]).await.remove(0);
+        let annotation = events
+            .iter()
+            .find(|event| event["type"] == "response.output_text.annotation.added")
+            .unwrap();
+        assert_eq!(annotation["item_id"], "msg_upstream__mh1");
+        assert_eq!(annotation["content_index"], 0);
+        assert_eq!(annotation["annotation"]["start_index"], 4);
+        assert_eq!(annotation["annotation"]["end_index"], 10);
+
+        let completed = events
+            .iter()
+            .find(|event| event["type"] == "response.completed")
+            .unwrap();
+        let output = completed["response"]["output"].as_array().unwrap();
+        assert_eq!(output.len(), 2);
+        assert_eq!(output[0]["content"][0]["text"], marker_text);
+        assert_eq!(output[0]["phase"], "commentary");
+        assert_eq!(output[1]["content"][0]["text"], answer);
+        assert_eq!(output[1]["content"][0]["annotations"][0]["start_index"], 4);
+        assert_eq!(output[1]["content"][0]["annotations"][0]["end_index"], 10);
+    }
+
+    #[tokio::test]
+    async fn stream_merges_interleaved_deltas_for_ordinary_parts() {
+        let first = "First.";
+        let second = "Second.";
+        let done_item = json!({
+            "id": "msg_upstream",
+            "type": "message",
+            "role": "assistant",
+            "status": "completed",
+            "content": [
+                { "type": "output_text", "text": first },
+                { "type": "output_text", "text": second }
+            ]
+        });
+        let mut added = message_item("", None);
+        added["status"] = json!("in_progress");
+        added["content"] = json!([]);
+        let mut sse = String::new();
+        sse.push_str(&event(json!({
+            "type": "response.output_item.added",
+            "output_index": 0,
+            "item": added,
+        })));
+        for (content_index, delta) in [(0, "Fi"), (1, "Se"), (0, "rst."), (1, "cond.")] {
+            sse.push_str(&event(json!({
+                "type": "response.output_text.delta",
+                "item_id": "msg_upstream",
+                "output_index": 0,
+                "content_index": content_index,
+                "delta": delta,
+            })));
+        }
+        sse.push_str(&event(json!({
+            "type": "response.output_item.done",
+            "output_index": 0,
+            "item": done_item,
+        })));
+        sse.push_str(&event(completed_event(json!([done_item]))));
+
+        let events = transform_with_chunks(&sse, &[]).await.remove(0);
+        let completed = events
+            .iter()
+            .find(|event| event["type"] == "response.completed")
+            .unwrap();
+        let output = completed["response"]["output"].as_array().unwrap();
+        assert_eq!(output.len(), 1);
+        assert_eq!(output[0]["content"].as_array().unwrap().len(), 2);
+        assert_eq!(output[0]["content"][0]["text"], first);
+        assert_eq!(output[0]["content"][1]["text"], second);
     }
 
     #[tokio::test]
@@ -1588,6 +2313,37 @@ mod tests {
             .find(|event| event["type"] == "response.completed")
             .unwrap();
         assert_eq!(completed["response"]["end_turn"], false);
+    }
+
+    #[tokio::test]
+    async fn stream_marker_only_continues_when_completed_has_no_output_or_done() {
+        let mut added = message_item("", None);
+        added["status"] = json!("in_progress");
+        added["content"] = json!([]);
+        let sse = format!(
+            "{}{}{}",
+            event(json!({
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "item": added,
+            })),
+            event(json!({
+                "type": "response.output_text.delta",
+                "item_id": "msg_upstream",
+                "output_index": 0,
+                "content_index": 0,
+                "delta": MARKER,
+            })),
+            event(completed_event_without_output()),
+        );
+        let events = transform_with_chunks(&sse, &[]).await.remove(0);
+        let completed = events
+            .iter()
+            .find(|event| event["type"] == "response.completed")
+            .unwrap();
+        assert_eq!(completed["response"]["end_turn"], false);
+        assert_eq!(completed["response"]["output"].as_array().unwrap().len(), 1);
+        assert_eq!(completed["response"]["output"][0]["phase"], "commentary");
     }
 
     #[tokio::test]

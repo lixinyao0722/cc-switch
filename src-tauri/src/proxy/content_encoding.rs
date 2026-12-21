@@ -4,8 +4,17 @@
 //! 请求侧（如 Codex Desktop 在登录态发压缩请求体）与响应侧（上游压缩响应体）
 //! 共用同一套解压逻辑。
 
+use async_compression::tokio::bufread::{BrotliDecoder, GzipDecoder, ZlibDecoder, ZstdDecoder};
 use axum::http::header::HeaderMap;
+use bytes::Bytes;
+use futures::stream::{Stream, StreamExt};
 use std::io::Read;
+use std::pin::Pin;
+use tokio::io::AsyncReadExt;
+use tokio_util::io::StreamReader;
+
+pub(crate) type DecodedByteStream =
+    Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send>>;
 
 /// 把 content-encoding 值拆成有序 coding 列表（去掉 identity 与空值）。
 ///
@@ -193,6 +202,80 @@ pub(crate) fn get_content_encoding(headers: &HeaderMap) -> Option<String> {
         return None;
     }
     Some(combined)
+}
+
+/// Decode a compressed byte stream using the same supported encodings as the
+/// buffered response path. Unsupported encodings return `None` so callers can
+/// preserve both the original bytes and their `Content-Encoding` header.
+pub(crate) fn decompress_stream<E>(
+    content_encoding: &str,
+    stream: impl Stream<Item = Result<Bytes, E>> + Send + 'static,
+    max_output_bytes: usize,
+) -> Option<DecodedByteStream>
+where
+    E: std::error::Error + Send + 'static,
+{
+    let codings = split_codings(content_encoding);
+    if codings.is_empty() || !codings.iter().all(|coding| is_single_supported(coding)) {
+        return None;
+    }
+
+    let source: DecodedByteStream = Box::pin(
+        stream.map(|chunk| chunk.map_err(|error| std::io::Error::other(error.to_string()))),
+    );
+    let mut current = source;
+    for coding in codings.iter().rev() {
+        current = decompress_stream_single(coding, current, max_output_bytes);
+    }
+    Some(current)
+}
+
+fn decompress_stream_single(
+    coding: &str,
+    stream: DecodedByteStream,
+    max_output_bytes: usize,
+) -> DecodedByteStream {
+    let coding = coding.to_string();
+    Box::pin(async_stream::stream! {
+        let reader = StreamReader::new(stream);
+        let mut buffer = vec![0u8; 64 * 1024];
+
+        macro_rules! emit_decoder {
+            ($decoder:expr) => {{
+                let mut decoder = $decoder;
+                let mut total = 0usize;
+                loop {
+                    match decoder.read(&mut buffer).await {
+                        Ok(0) => return,
+                        Ok(read) => {
+                            total = total.saturating_add(read);
+                            if total > max_output_bytes {
+                                yield Err(std::io::Error::other(format!(
+                                    "decompressed stream exceeds {max_output_bytes} bytes"
+                                )));
+                                return;
+                            }
+                            yield Ok(Bytes::copy_from_slice(&buffer[..read]));
+                        }
+                        Err(error) => {
+                            yield Err(error);
+                            return;
+                        }
+                    }
+                }
+            }};
+        }
+
+        match coding.as_str() {
+            "gzip" | "x-gzip" => emit_decoder!(GzipDecoder::new(reader)),
+            "deflate" => emit_decoder!(ZlibDecoder::new(reader)),
+            "br" => emit_decoder!(BrotliDecoder::new(reader)),
+            "zstd" | "zst" => emit_decoder!(ZstdDecoder::new(reader)),
+            _ => yield Err(std::io::Error::other(format!(
+                "unsupported content-encoding: {coding}"
+            ))),
+        }
+    })
 }
 
 #[cfg(test)]

@@ -45,8 +45,10 @@ flate2 = "1"
 brotli = "7"
 zstd = "0.13"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "sync", "net"] }
+tokio-util = { version = "0.7", features = ["io"] }
 futures = "0.3"
 async-stream = "0.3"
+async-compression = { version = "0.4", default-features = false, features = ["tokio", "gzip", "zlib", "brotli", "zstd"] }
 bytes = "1.5"
 axum = "0.7"
 tower = "0.4"

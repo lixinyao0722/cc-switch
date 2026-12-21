@@ -3,7 +3,10 @@
 //! 统一处理流式和非流式 API 响应
 
 use super::{
-    content_encoding::{decompress_body_with_limit, get_content_encoding, DecompressError},
+    content_encoding::{
+        decompress_body_with_limit, decompress_stream, get_content_encoding,
+        is_supported_content_encoding, DecompressError,
+    },
     forwarder::ActiveConnectionGuard,
     handler_config::{StreamUsageEventFilter, UsageParserConfig},
     handler_context::{RequestContext, StreamingTimeoutConfig},
@@ -148,6 +151,48 @@ pub fn is_sse_response(response: &ProxyResponse) -> bool {
     response.is_sse()
 }
 
+type StreamBytes = Result<Bytes, std::io::Error>;
+type ByteStream = std::pin::Pin<Box<dyn Stream<Item = StreamBytes> + Send>>;
+
+fn prepare_streaming_response(
+    response: ProxyResponse,
+    normalize_modelhub_response: bool,
+    tag: &'static str,
+) -> (HeaderMap, ByteStream) {
+    let mut response_headers = response.headers().clone();
+    strip_hop_by_hop_response_headers(&mut response_headers);
+
+    let mut stream: ByteStream = Box::pin(response.bytes_stream());
+    let encoding = get_content_encoding(&response_headers);
+    let supported_encoding = encoding
+        .as_deref()
+        .is_some_and(is_supported_content_encoding);
+    if let Some(encoding) = encoding.as_deref() {
+        if supported_encoding {
+            log::debug!("[{tag}] 解压流式响应: content-encoding={encoding}");
+            stream = decompress_stream(encoding, stream, MAX_RESPONSE_BODY_BYTES)
+                .expect("supported content-encoding must produce a decoder");
+        } else {
+            log::warn!(
+                "[{tag}] 流式响应含不支持的 content-encoding={encoding}，跳过 ModelHub 改写并原样透传"
+            );
+        }
+    }
+
+    let should_normalize_after_encoding =
+        normalize_modelhub_response && (encoding.is_none() || supported_encoding);
+    if should_normalize_after_encoding {
+        stream = Box::pin(
+            transform_codex_responses_modelhub::create_modelhub_responses_sse_stream(stream),
+        );
+    }
+    if supported_encoding || (normalize_modelhub_response && encoding.is_none()) {
+        strip_entity_headers_for_rebuilt_body(&mut response_headers);
+    }
+
+    (response_headers, stream)
+}
+
 /// 处理流式响应
 pub async fn handle_streaming(
     response: ProxyResponse,
@@ -165,20 +210,8 @@ pub async fn handle_streaming(
         status.as_u16(),
         format_headers(response.headers())
     );
-    // 检查流式响应是否被压缩（SSE 通常不压缩，如果压缩则 SSE 解析会失败）
-    if let Some(encoding) = get_content_encoding(response.headers()) {
-        log::warn!(
-            "[{}] 流式响应含 content-encoding={encoding}，SSE 解析可能失败。\
-             上游在 accept-encoding 透传后压缩了 SSE 流。",
-            ctx.tag
-        );
-    }
-
-    let mut response_headers = response.headers().clone();
-    strip_hop_by_hop_response_headers(&mut response_headers);
-    if normalize_modelhub_response {
-        response_headers.remove(axum::http::header::CONTENT_LENGTH);
-    }
+    let (response_headers, stream) =
+        prepare_streaming_response(response, normalize_modelhub_response, ctx.tag);
 
     let mut builder = axum::response::Response::builder().status(status);
 
@@ -186,19 +219,6 @@ pub async fn handle_streaming(
     for (key, value) in &response_headers {
         builder = builder.header(key, value);
     }
-
-    // 创建字节流；ModelHub 原生 Responses 需要补齐浏览器完成标记的 phase。
-    let upstream_stream = response.bytes_stream();
-    let stream: std::pin::Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send>> =
-        if normalize_modelhub_response {
-            Box::pin(
-                transform_codex_responses_modelhub::create_modelhub_responses_sse_stream(
-                    upstream_stream,
-                ),
-            )
-        } else {
-            Box::pin(upstream_stream)
-        };
 
     // 创建使用量收集器；关闭 usage logging 时不要在流式热路径上解析每个 SSE event。
     let usage_collector = create_usage_collector(ctx, state, status.as_u16(), parser_config);
@@ -1155,6 +1175,7 @@ mod tests {
     use crate::provider::ProviderMeta;
     use crate::proxy::failover_switch::FailoverSwitchManager;
     use crate::proxy::provider_router::ProviderRouter;
+    use crate::proxy::providers::codex_responses_sse::sse_event;
     use crate::proxy::providers::{
         codex_chat_history::CodexChatHistoryStore, gemini_shadow::GeminiShadowStore,
     };
@@ -1534,6 +1555,112 @@ mod tests {
             "压缩炸弹应被拒绝而不是完整展开: {:?}",
             result.map(|(_, _, body)| body.len())
         );
+    }
+
+    #[tokio::test]
+    async fn streaming_gzip_sse_is_decoded_before_modelhub_rewrite_without_stale_headers() {
+        let marker = "::browser-complete{title=\"Checked both tasks\"}";
+        let added = json!({
+            "id": "msg_upstream",
+            "type": "message",
+            "role": "assistant",
+            "status": "in_progress",
+            "content": []
+        });
+        let done = json!({
+            "id": "msg_upstream",
+            "type": "message",
+            "role": "assistant",
+            "status": "completed",
+            "content": [{ "type": "output_text", "text": marker }]
+        });
+        let events = [
+            sse_event(
+                "response.output_item.added",
+                json!({"type": "response.output_item.added", "output_index": 0, "item": added}),
+            ),
+            sse_event(
+                "response.output_text.delta",
+                json!({"type": "response.output_text.delta", "item_id": "msg_upstream", "output_index": 0, "content_index": 0, "delta": marker}),
+            ),
+            sse_event(
+                "response.completed",
+                json!({"type": "response.completed", "response": {"id": "resp_upstream", "status": "completed", "output": [done]}}),
+            ),
+        ];
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        for event in events {
+            std::io::Write::write_all(&mut encoder, &event).unwrap();
+        }
+        let compressed = encoder.finish().unwrap();
+        let compressed_len = compressed.len();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("text/event-stream"),
+        );
+        headers.insert(
+            axum::http::header::CONTENT_ENCODING,
+            axum::http::HeaderValue::from_static("gzip"),
+        );
+        headers.insert(
+            axum::http::header::CONTENT_LENGTH,
+            axum::http::HeaderValue::from_str(&compressed_len.to_string()).unwrap(),
+        );
+        let response =
+            ProxyResponse::buffered(http::StatusCode::OK, headers, Bytes::from(compressed));
+        let (headers, stream) = prepare_streaming_response(response, true, "test");
+        assert!(!headers.contains_key(axum::http::header::CONTENT_ENCODING));
+        assert!(!headers.contains_key(axum::http::header::CONTENT_LENGTH));
+        let output = stream
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .map(|chunk| chunk.expect("decoded stream"))
+            .collect::<Vec<_>>();
+        let events = parse_sse(&output);
+        let completed = events
+            .iter()
+            .find(|event| event["type"] == "response.completed")
+            .unwrap();
+        assert_eq!(completed["response"]["end_turn"], false);
+        assert_eq!(completed["response"]["output"][0]["phase"], "commentary");
+    }
+
+    #[tokio::test]
+    async fn streaming_decompression_rejects_oversized_output() {
+        let compressed = {
+            let payload = vec![b'a'; 1024];
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            std::io::Write::write_all(&mut encoder, &payload).unwrap();
+            encoder.finish().unwrap()
+        };
+        let stream = futures::stream::iter([Ok::<_, std::io::Error>(Bytes::from(compressed))]);
+        let output = decompress_stream("gzip", stream, 100)
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await;
+        assert!(output.iter().any(|chunk| chunk.is_err()));
+    }
+
+    fn parse_sse(chunks: &[Bytes]) -> Vec<Value> {
+        let text = String::from_utf8(
+            chunks
+                .iter()
+                .flat_map(|chunk| chunk.iter().copied())
+                .collect(),
+        )
+        .expect("UTF-8 SSE");
+        text.split("\n\n")
+            .filter_map(|block| {
+                block.lines().find_map(|line| {
+                    strip_sse_field(line, "data")
+                        .filter(|data| *data != "[DONE]")
+                        .and_then(|data| serde_json::from_str(data).ok())
+                })
+            })
+            .collect()
     }
 
     #[test]
