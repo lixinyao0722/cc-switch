@@ -8,6 +8,7 @@ use super::{
     handler_config::{StreamUsageEventFilter, UsageParserConfig},
     handler_context::{RequestContext, StreamingTimeoutConfig},
     hyper_client::{ProxyResponse, MAX_RESPONSE_BODY_BYTES},
+    providers::transform_codex_responses_modelhub,
     server::ProxyState,
     sse::{strip_sse_field, take_sse_block},
     usage::parser::TokenUsage,
@@ -156,6 +157,8 @@ pub async fn handle_streaming(
     connection_guard: Option<ActiveConnectionGuard>,
 ) -> Response {
     let status = response.status();
+    let normalize_modelhub_response =
+        transform_codex_responses_modelhub::should_normalize_modelhub_response(ctx);
     log::debug!(
         "[{}] 已接收上游流式响应: status={}, headers={}",
         ctx.tag,
@@ -173,6 +176,9 @@ pub async fn handle_streaming(
 
     let mut response_headers = response.headers().clone();
     strip_hop_by_hop_response_headers(&mut response_headers);
+    if normalize_modelhub_response {
+        response_headers.remove(axum::http::header::CONTENT_LENGTH);
+    }
 
     let mut builder = axum::response::Response::builder().status(status);
 
@@ -181,8 +187,18 @@ pub async fn handle_streaming(
         builder = builder.header(key, value);
     }
 
-    // 创建字节流
-    let stream = response.bytes_stream();
+    // 创建字节流；ModelHub 原生 Responses 需要补齐浏览器完成标记的 phase。
+    let upstream_stream = response.bytes_stream();
+    let stream: std::pin::Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send>> =
+        if normalize_modelhub_response {
+            Box::pin(
+                transform_codex_responses_modelhub::create_modelhub_responses_sse_stream(
+                    upstream_stream,
+                ),
+            )
+        } else {
+            Box::pin(upstream_stream)
+        };
 
     // 创建使用量收集器；关闭 usage logging 时不要在流式热路径上解析每个 SSE event。
     let usage_collector = create_usage_collector(ctx, state, status.as_u16(), parser_config);
@@ -220,6 +236,8 @@ pub async fn handle_non_streaming(
     // guard 在函数 scope 内持有，整包响应读取完成后随函数返回一并 drop
     _connection_guard: Option<ActiveConnectionGuard>,
 ) -> Result<Response, ProxyError> {
+    let normalize_modelhub_response =
+        transform_codex_responses_modelhub::should_normalize_modelhub_response(ctx);
     // 整包超时：仅在故障转移开启且配置值非零时生效
     let body_timeout =
         if ctx.app_config.auto_failover_enabled && ctx.app_config.non_streaming_timeout > 0 {
@@ -228,7 +246,7 @@ pub async fn handle_non_streaming(
             Duration::ZERO
         };
     let decoded = read_decoded_body(response, ctx.tag, body_timeout).await;
-    let (mut response_headers, status, body_bytes) = match decoded {
+    let (mut response_headers, status, mut body_bytes) = match decoded {
         Ok(decoded) => decoded,
         Err(error) => {
             if let Some(pending) = ctx.modelhub_checkpoint.clone() {
@@ -238,6 +256,15 @@ pub async fn handle_non_streaming(
         }
     };
     strip_hop_by_hop_response_headers(&mut response_headers);
+
+    if normalize_modelhub_response {
+        if let Some(normalized) =
+            transform_codex_responses_modelhub::normalize_modelhub_response_body(&body_bytes)
+        {
+            body_bytes = normalized;
+            strip_entity_headers_for_rebuilt_body(&mut response_headers);
+        }
+    }
 
     log::debug!(
         "[{}] 上游响应体已接收: bytes={} (content omitted)",
